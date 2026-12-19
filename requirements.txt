@@ -1,1 +1,1 @@
-# Native Hermes plugin API and the gateway's discord.py; no package dependencies.
+# Native Hermes plugin API only; no package dependencies.

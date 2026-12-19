@@ -1,22 +1,17 @@
 # Hermes Thread Mark reference
 
-## Rename rules
+## Title rules
 
-- Marks appear in this order: 🔺 🐌 ⏱️ 🔁 💻. A space separates each mark from the next part of the name.
+- Marks appear in this order: 🔺 🐌 ⏱️ 🔁 💻. A space separates each mark from the rest of the title.
 - The parser accepts an existing ⏱ without its emoji presentation suffix. It deduplicates marks and accepts marks with no spaces between them.
-- The plugin trims the end of long names so that they fit in 100 UTF-16 units. It uses `thread` when no base name remains.
-- The plugin applies words left to right. `clear low` removes all active marks, then adds 🐌. Invalid words leave the thread unchanged.
-- Discord permits two renames per thread in ten minutes. A Discord rate limit or an edit timeout returns a rate-limit message instead of waiting longer.
+- The plugin applies words left to right. `clear low` removes all active marks, then adds 🐌. Invalid words leave the title unchanged.
+- A title longer than the store's limit is refused, with no change. Clearing every mark from a title that held only marks leaves the chat untitled.
 
 ## Gateway integration
 
-Outside Discord, the typed command reads and writes the session title through `runner.persistence` (`sessions.get_title` and `sessions.set_title`, the store calls behind `/title`). The handler receives `session_id` from the host's plugin command dispatch. The title write is one compare-and-swap transaction, so a competing rename loses instead of being overwritten. Clearing every mark from a title that held only marks leaves the chat untitled.
+`register_command` adds `/mark` with `busy_policy="dispatch"`, so the host runs it at once while a turn runs. The Discord adapter mirrors it into the slash picker and sends a picked command through the same plugin dispatch as typed text.
 
-`register_command` adds `/mark` to the Discord picker and handles typed commands in idle sessions. The Discord handler factory replaces the picker callback. It checks authorization, then responds directly without entering gateway message dispatch. This lets the picker work during an agent turn.
-
-The replacement preserves the command payload so it does not trigger another command sync. If the plugin loads after the bot connects and the command is absent, it registers just `/mark` with Discord.
-
-The typed command uses `gateway.run._gateway_runner_ref`, `runner.adapters`, `runner._profile_adapters`, and `adapter._client` to find the thread. The picker uses `adapter._check_slash_authorization`. The tests check these integration points against the real gateway and adapter, without connecting to Discord.
+The handler receives `session_id` from the host's plugin command dispatch. It reads and writes the title through `gateway.run._gateway_runner_ref().persistence` (`sessions.get_title` and `sessions.set_title`, the store calls behind `/title`). The title write is one compare-and-swap transaction, so a competing rename loses instead of being overwritten. The tests check these integration points against the real gateway.
 
 ## Run the tests
 
