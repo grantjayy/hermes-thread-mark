@@ -189,3 +189,73 @@ def test_gateway_coupling_names_exist():
     assert hasattr(DiscordAdapter, "_check_slash_authorization")
     assert hasattr(DiscordAdapter, "_wire_plugin_handlers")
     assert "_profile_adapters" in Path(gateway_run.__file__).read_text()
+
+def _session_store(tmp_path, session_id, title=None):
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+
+    store = open_persistence(profile_scope(home=tmp_path / "home"))
+    store.sessions.create(NewSession(session_id=session_id, source="local", user_id="owner",
+                                     chat_id=f"local-{session_id}", chat_type="dm"))
+    if title:
+        store.sessions.set_title(session_id, title)
+    return store
+
+
+def test_app_chat_marks_the_hermes_title(plugin, tmp_path, monkeypatch):
+    """Outside Discord, /mark toggles the same marks on the session title through host dispatch."""
+    import gateway.run as gateway_run
+    from hermes_cli.plugin_command_dispatch import invoke_plugin_command
+
+    store = _session_store(tmp_path, "app-chat", "Fix the build")
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=store))
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "local")
+    handler = plugin.entry["handler"]
+
+    def mark(args, session_id="app-chat"):
+        return asyncio.run(invoke_plugin_command(handler, args, source=None, session_id=session_id,
+                                                 session_key="key", platform="local"))
+
+    assert mark("top wait") == "Marks: 🔺 top, ⏱️ wait"
+    assert store.sessions.get_title("app-chat") == "🔺 ⏱️ Fix the build"
+    assert mark("wait") == "Marks: 🔺 top"
+    assert store.sessions.get_title("app-chat") == "🔺 Fix the build"
+    assert mark("").startswith("Marks: 🔺 top\nUsage:")
+    assert mark("urgent").startswith("Usage:")
+    assert mark("clear") == "No marks on this chat."
+    assert store.sessions.get_title("app-chat") == "Fix the build"
+    # The mark is a user rename: an automatic title never replaces it afterwards.
+    assert str(getattr(store.sessions.get_title_source("app-chat"), "value", "")) == "user"
+
+    # An untitled chat takes the marks alone, and clearing them leaves it untitled again.
+    _session_store(tmp_path, "untitled").close()
+    assert mark("wait", "untitled") == "Marks: ⏱️ wait"
+    assert store.sessions.get_title("untitled") == "⏱️"
+    assert mark("wait", "untitled") == "No marks on this chat."
+    assert store.sessions.get_title("untitled") is None
+
+    # A title another chat holds is refused without a change.
+    _session_store(tmp_path, "other", "🔺 Fix the build").close()
+    reply = mark("top")
+    assert reply.startswith("Could not change the chat title") and store.sessions.get_title("app-chat") == "Fix the build"
+
+    assert mark("top", "") == "Could not find this chat's session."
+    store.close()
+
+
+def test_discord_typed_mark_still_renames_only_the_thread(plugin, tmp_path, monkeypatch):
+    import gateway.run as gateway_run
+
+    store = _session_store(tmp_path, "discord-chat", "Weekly report")
+    thread = FakeThread(778, "Weekly report")
+    adapter = SimpleNamespace(_client=SimpleNamespace(get_channel=lambda cid: thread if cid == 778 else None))
+    from gateway.config import Platform
+
+    runner = SimpleNamespace(adapters={Platform.DISCORD: adapter}, _profile_adapters={}, persistence=store)
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: runner)
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "778")
+    assert asyncio.run(plugin.entry["handler"]("top", session_id="discord-chat")) is None
+    assert thread.name == "🔺 Weekly report"
+    assert store.sessions.get_title("discord-chat") == "Weekly report"
+    store.close()

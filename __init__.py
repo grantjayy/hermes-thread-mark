@@ -1,6 +1,9 @@
-"""/mark: toggle priority emoji at the front of the current Discord thread name.
+"""/mark: toggle priority emoji at the front of the current Discord thread name or Hermes chat title.
 
-Two entry points share one rename routine:
+In a Discord thread, /mark renames the thread. Anywhere else (the Hermes desktop and mobile apps,
+the CLI, other messaging platforms), it toggles the same marks on the Hermes session title.
+
+Two Discord entry points share one rename routine:
 
 - The native Discord slash command. A Discord handler factory replaces the callback of the
   auto-registered ``/mark`` command, so the interaction renames the thread directly and answers
@@ -56,10 +59,10 @@ def split_name(name: str) -> tuple[list[str], str]:
         rest = stripped[len(match):]
 
 
-def compose_name(active: Iterable[str], base: str) -> str:
+def compose_name(active: Iterable[str], base: str, fallback: str = "thread") -> str:
     keys = set(active)
     prefix = "".join(MARKS[key] + " " for key in MARKS if key in keys)
-    base = base.strip() or "thread"
+    base = base.strip() or fallback
     while base and _utf16_len(prefix + base) > _NAME_LIMIT:
         base = base[:-1]
     return (prefix + base).rstrip()
@@ -73,7 +76,7 @@ def parse_args(raw: str) -> Optional[list[str]]:
     return words
 
 
-def apply_args(name: str, words: list[str]) -> str:
+def apply_args(name: str, words: list[str], fallback: str = "thread") -> str:
     active, base = split_name(name)
     current = set(active)
     for word in words:
@@ -81,13 +84,13 @@ def apply_args(name: str, words: list[str]) -> str:
             current.clear()
         else:
             current ^= {word}
-    return compose_name(current, base)
+    return compose_name(current, base, fallback)
 
 
-def describe(name: str) -> str:
+def describe(name: str, noun: str = "thread") -> str:
     active, _base = split_name(name)
     if not active:
-        return "No marks on this thread."
+        return f"No marks on this {noun}."
     return "Marks: " + ", ".join(f"{MARKS[key]} {key}" for key in MARKS if key in active)
 
 
@@ -155,12 +158,47 @@ async def _resolve_thread(thread_id: str) -> Any:
     return None
 
 
-async def handle_text_command(raw_args: str) -> Optional[str]:
+async def mark_session_title(raw_args: str, session_id: str) -> str:
+    """Toggle marks on the Hermes title of *session_id*, through the store ``/title`` writes."""
+    from gateway.run import _gateway_runner_ref
+    from persistence.conversation.sessions import sanitize_title
+
+    words = parse_args(raw_args)
+    if words is None:
+        return USAGE
+    if not session_id:
+        return "Could not find this chat's session."
+    runner = _gateway_runner_ref()
+    store = getattr(runner, "persistence", None) if runner is not None else None
+    if store is None:
+        return "Chat titles are unavailable right now."
+    lock = _locks.setdefault(f"session:{session_id}", asyncio.Lock())
+    async with lock:
+        current = await store.aio.sessions.get_title(session_id) or ""
+        if not words:
+            return describe(current, "chat") + "\n" + USAGE
+        try:
+            new_title = sanitize_title(apply_args(current, words, fallback="")) or ""
+        except ValueError as exc:
+            return f"Could not change the chat title: {exc}"
+        if new_title == current:
+            return describe(current, "chat")
+        try:
+            # Clearing every mark from a title that held only marks leaves the chat untitled.
+            if not await store.aio.sessions.set_title(session_id, new_title or None):
+                return "Could not find this chat's session."
+        except ValueError as exc:  # another chat holds the title, or the title is locked
+            return f"Could not change the chat title: {exc}"
+        logger.info("hermes-thread-mark: session %s retitled %r -> %r", session_id, current, new_title)
+        return describe(new_title, "chat")
+
+
+async def handle_text_command(raw_args: str, session_id: str = "") -> Optional[str]:
     """Typed ``/mark ...`` through gateway plugin command dispatch."""
     from gateway.session_context import get_session_env
 
     if get_session_env("HERMES_SESSION_PLATFORM", "") != "discord":
-        return "/mark works only in Discord threads."
+        return await mark_session_title(raw_args, session_id or get_session_env("HERMES_SESSION_ID", ""))
     thread_id = get_session_env("HERMES_SESSION_THREAD_ID", "")
     if not thread_id:
         return "Use /mark inside a thread."
