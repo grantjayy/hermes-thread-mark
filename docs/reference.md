@@ -10,6 +10,8 @@
 
 ## Gateway integration
 
+Outside Discord, the typed command reads and writes the session title through `runner.persistence` (`sessions.get_title` and `sessions.set_title`, the store calls behind `/title`). The handler receives `session_id` from the host's plugin command dispatch. The title write is one compare-and-swap transaction, so a competing rename loses instead of being overwritten. Clearing every mark from a title that held only marks leaves the chat untitled.
+
 `register_command` adds `/mark` to the Discord picker and handles typed commands in idle sessions. The Discord handler factory replaces the picker callback. It checks authorization, then responds directly without entering gateway message dispatch. This lets the picker work during an agent turn.
 
 The replacement preserves the command payload so it does not trigger another command sync. If the plugin loads after the bot connects and the command is absent, it registers just `/mark` with Discord.

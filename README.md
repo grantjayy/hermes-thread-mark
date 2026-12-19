@@ -1,6 +1,6 @@
 # Hermes Thread Mark
 
-`/mark` adds or removes priority emoji at the front of a Discord thread name. You can see which threads need attention without opening them.
+`/mark` adds or removes priority emoji at the front of a Discord thread name, or of the chat title in the Hermes apps and CLI. You can see which conversations need attention without opening them.
 
 ## Why
 
@@ -41,6 +41,8 @@ Pick `/mark` in a Discord thread and use any of these words in `args`:
 Each mark word adds its emoji if absent and removes it if present. Separate words with spaces or commas. Letter case does not matter. With no words, `/mark` shows the current marks.
 
 The slash command renames the thread directly and sends a private reply. You can also type `/mark top` as text when Hermes is idle.
+
+Outside a Discord thread (the Hermes desktop and mobile apps, the CLI, other messaging platforms), `/mark` toggles the same marks on the Hermes chat title instead. It writes the title the way `/title` does, so an automatic title never replaces it, and it refuses a title that another chat already holds. A Discord thread keeps its own name: `/mark` there does not change the Hermes title.
 
 ## Tests
 
