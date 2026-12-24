@@ -20,11 +20,17 @@
 
 ## Configuration
 
-The plugin has no settings. The empty map shows its full default configuration. Do not paste it into your Hermes config.
+Session status is off by default. To turn it on, set `session_status` in the profile that owns the chats and give that profile a `TYPESAFE_AI_JEV_KEY`:
 
 ```yaml
-{}
+plugins:
+  entries:
+    hermes-thread-mark:
+      settings:
+        session_status: true
 ```
+
+Reload the plugin or restart the gateway after you turn it on for the first time. Turning it off takes effect at once: the plugin removes the emoji and pins it added and nothing else.
 
 ## How it works
 
@@ -39,7 +45,23 @@ Use any of these words after `/mark`:
 
 Each mark word adds its emoji if absent and removes it if present. Separate words with spaces or commas. Letter case does not matter. With no words, `/mark` shows the current marks.
 
-`/mark` changes only the Hermes chat title. It never renames a Discord thread or another platform's conversation. It writes the title the way `/title` does, so an automatic title never replaces it, and it refuses a title that another chat already holds.
+With `session_status` off, `/mark` changes only the Hermes chat title and never renames another platform's conversation. It writes the title the way `/title` does, so an automatic title never replaces it, and it refuses a title that another chat already holds.
+
+## Session status
+
+Session status puts one emoji behind your marks, for example `⏱️✋ Contract review`:
+
+- ✋ needs you: a question, a decision, a step for you or an open approval prompt
+- ⏳ the agent works on your message, or its own work still runs
+- 👀 an answer to read
+- ✅ done
+- ⚠️ the turn stopped or failed
+
+⏱️ also appears by itself while the chat waits on a person or company outside, and leaves when that ends. A ⏱️ you set with `/mark wait` stays until you remove it.
+
+✋ chats are pinned until they stop needing you, 👀 chats until you open them or a day passes. A pin you set, and a chat you unpin, stay as you left them. Discord threads get the same name as the chat, except while the agent works on your message, because every rename leaves a line in the thread.
+
+**Privacy:** most states come from the reply's own markers. Replies without one, and replies that may describe an outside wait, are sent to [TypeSafe](https://typesafe.ai) after Hermes redacts credentials. See the [reference](docs/reference.md#session-status).
 
 ## Tests
 
@@ -47,6 +69,7 @@ Set up the test environment and `gate` function in the [reference](docs/referenc
 
 ```bash
 gate "$PLUGIN/tests/test_mark.py" -j 1 --file-retries 0 --file-timeout 900 --scratch-directory "$WORK/tmp/test_mark" -- -p no:cacheprovider --junitxml="$WORK/test_mark.xml"
+gate "$PLUGIN/tests/test_status.py" -j 1 --file-retries 0 --file-timeout 900 --scratch-directory "$WORK/tmp/test_status" -- -p no:cacheprovider --junitxml="$WORK/test_status.xml"
 ```
 
 ## License

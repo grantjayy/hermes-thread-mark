@@ -1,53 +1,31 @@
-"""/mark: toggle priority emoji at the front of the current Hermes chat title.
+"""/mark toggles priority emoji on a chat's title, and session status keeps the title showing who acts next.
 
-The command works the same in every client: the Hermes desktop and mobile apps, the CLI and TUI,
-Discord, Slack and the other messaging platforms. It changes only the Hermes session title. It
-never renames a Discord thread or any other platform's conversation.
-
-The command is registered with ``busy_policy="dispatch"``, so it runs at once while an agent turn
-is running in the chat instead of being queued behind the turn or read as an interrupt.
+``/mark`` works the same in every client and is registered with ``busy_policy="dispatch"``, so it runs at
+once while an agent turn is running instead of being queued behind the turn or read as an interrupt.
+Session status is off until ``settings.session_status`` is true (``worker.py``).
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Iterable, Optional
+import threading
+from pathlib import Path
+from typing import Optional
+
+from .records import Records
+from .titles import MARKS, compose_title, split_title
+from .worker import Worker
 
 logger = logging.getLogger(__name__)
 
-# Order here is the order the marks appear in the title.
-MARKS: dict[str, str] = {"top": "🔺", "low": "🐌", "wait": "⏱️", "repeat": "🔁", "computer": "💻"}
 ARGS_HINT = "top|low|wait|repeat|computer|clear"
 DESCRIPTION = "Toggle chat priority marks: top, low, wait, repeat, computer, clear"
 USAGE = (
     "Usage: /mark top|low|wait|repeat|computer (toggle, several allowed) or /mark clear.\n"
     "🔺 top · 🐌 low · ⏱️ wait · 🔁 repeat · 💻 computer"
 )
-# A bare "⏱" (no variation selector) is accepted when reading an existing title.
-_VARIANTS: dict[str, str] = {**{emoji: key for key, emoji in MARKS.items()}, "⏱": "wait"}
 _locks: dict[str, asyncio.Lock] = {}
-
-
-def split_name(name: str) -> tuple[list[str], str]:
-    """``(active mark keys, base title)`` for a title."""
-    active: list[str] = []
-    rest = name
-    while True:
-        stripped = rest.lstrip()
-        match = next((e for e in sorted(_VARIANTS, key=len, reverse=True) if stripped.startswith(e)), None)
-        if match is None:
-            return active, stripped
-        key = _VARIANTS[match]
-        if key not in active:
-            active.append(key)
-        rest = stripped[len(match):]
-
-
-def compose_name(active: Iterable[str], base: str) -> str:
-    keys = set(active)
-    prefix = "".join(MARKS[key] + " " for key in MARKS if key in keys)
-    return (prefix + base.strip()).rstrip()
 
 
 def parse_args(raw: str) -> Optional[list[str]]:
@@ -58,26 +36,25 @@ def parse_args(raw: str) -> Optional[list[str]]:
     return words
 
 
-def apply_args(name: str, words: list[str]) -> str:
-    active, base = split_name(name)
+def toggle(active: set[str], words: list[str]) -> set[str]:
     current = set(active)
     for word in words:
-        if word == "clear":
-            current.clear()
-        else:
-            current ^= {word}
-    return compose_name(current, base)
+        current = set() if word == "clear" else current ^ {word}
+    return current
 
 
-def describe(name: str) -> str:
-    active, _base = split_name(name)
+def describe(active: set[str]) -> str:
     if not active:
         return "No marks on this chat."
     return "Marks: " + ", ".join(f"{MARKS[key]} {key}" for key in MARKS if key in active)
 
 
-async def mark_session_title(raw_args: str, session_id: str) -> str:
-    """Toggle marks on the Hermes title of *session_id*, through the store ``/title`` writes."""
+async def mark_session_title(raw_args: str, session_id: str, records: Optional[Records] = None) -> str:
+    """Toggle marks on the Hermes title of *session_id*, through the store ``/title`` writes.
+
+    With *records* (session status is on), a ⏱️ that status set is not the person's mark: ``wait`` toggles
+    their own, and the emoji stays while either holds.
+    """
     from gateway.run import _gateway_runner_ref
     from persistence.conversation.sessions import sanitize_title
 
@@ -93,30 +70,88 @@ async def mark_session_title(raw_args: str, session_id: str) -> str:
     lock = _locks.setdefault(f"session:{session_id}", asyncio.Lock())
     async with lock:
         current = await store.aio.sessions.get_title(session_id) or ""
+        record = records.get(session_id) if records is not None else None
+        marks, status, base = split_title(current, record.ours if record else ())
+        active = set(marks)
+        if record and not record.manual_wait:
+            active.discard("wait")
         if not words:
-            return describe(current) + "\n" + USAGE
+            return describe(active) + "\n" + USAGE
+        wanted = toggle(active, words)
+        shown = wanted | ({"wait"} if record and record.auto_wait else set())
         try:
-            new_title = sanitize_title(apply_args(current, words)) or ""
+            new_title = sanitize_title(compose_title(shown, status, base)) or ""
         except ValueError as exc:
             return f"Could not change the chat title: {exc}"
-        if new_title == current:
-            return describe(current)
-        try:
-            # Clearing every mark from a title that held only marks leaves the chat untitled.
-            if not await store.aio.sessions.set_title(session_id, new_title or None):
-                return "Could not find this chat's session."
-        except ValueError as exc:  # another chat holds the title, or the title is locked
-            return f"Could not change the chat title: {exc}"
-        logger.info("hermes-thread-mark: session %s retitled %r -> %r", session_id, current, new_title)
-        return describe(new_title)
-
-
-async def handle_text_command(raw_args: str, session_id: str = "") -> Optional[str]:
-    """``/mark ...`` from any client, through the host's plugin command dispatch."""
-    from gateway.session_context import get_session_env
-
-    return await mark_session_title(raw_args, session_id or get_session_env("HERMES_SESSION_ID", ""))
+        if new_title != current:
+            try:
+                # Clearing every mark from a title that held only marks leaves the chat untitled.
+                if not await store.aio.sessions.set_title(session_id, new_title or None):
+                    return "Could not find this chat's session."
+            except ValueError as exc:  # another chat holds the title, or the title is locked
+                return f"Could not change the chat title: {exc}"
+            logger.info("hermes-thread-mark: session %s retitled %r -> %r", session_id, current, new_title)
+        if records is not None:
+            records.change(session_id, manual_wait="wait" in wanted)
+        return describe(wanted)
 
 
 def register(ctx) -> None:
+    from hermes_constants import get_default_hermes_root, get_hermes_home, set_hermes_home_override
+    from hermes_constants import reset_hermes_home_override
+
+    # Registration runs in the plugin's own profile; later calls can come from any thread.
+    home = Path(get_hermes_home()).resolve()
+    root = Path(get_default_hermes_root(home=home)).resolve()
+
+    def in_home(read, where: Path = home):
+        token = set_hermes_home_override(where)
+        try:
+            return read()
+        finally:
+            reset_hermes_home_override(token)
+
+    def enabled() -> bool:
+        return in_home(lambda: ctx.get_config("session_status", False)) is True
+
+    data = Path(ctx.state.data_dir)
+    # Off and never on: no file, no thread.
+    records = Records(data) if enabled() or (data / "status.sqlite3").exists() else None
+
+    async def handle_text_command(raw_args: str, session_id: str = "") -> Optional[str]:
+        """``/mark ...`` from any client, through the host's plugin command dispatch."""
+        from gateway.session_context import get_session_env
+
+        return await mark_session_title(raw_args, session_id or get_session_env("HERMES_SESSION_ID", ""),
+                                        records if records is not None and enabled() else None)
+
     ctx.register_command("mark", handle_text_command, DESCRIPTION, args_hint=ARGS_HINT, busy_policy="dispatch")
+    if records is None:
+        return
+
+    def telegram_groups() -> frozenset[str]:
+        from hermes_cli.config import load_config_readonly
+
+        telegram = in_home(load_config_readonly, root).get("telegram") or {}
+        return frozenset(str(chat) for chat in telegram.get("free_response_chats") or ())
+
+    worker = Worker(home=home, root=root, records=records, enabled=enabled, jev_key=lambda: _jev_key(home),
+                    redact=lambda text: ctx.redact_text(text, force=True), telegram_groups=telegram_groups)
+    ctx.register_hook("on_session_prompt", worker.prompt_opened)
+    ctx.register_hook("on_session_prompt_settled", worker.prompt_settled)
+    stop = threading.Event()
+    ctx.on_unload(stop.set)
+    threading.Thread(target=worker.run, args=(stop,), name="session-status", daemon=True).start()
+
+
+def _jev_key(home: Path) -> str:
+    from agent.secret_scope import build_profile_secret_scope, get_secret_str, reset_secret_scope, set_secret_scope
+
+    token = set_secret_scope(build_profile_secret_scope(home), profile_home=str(home))
+    try:
+        key = get_secret_str("TYPESAFE_AI_JEV_KEY")
+    finally:
+        reset_secret_scope(token)
+    if not key:
+        raise RuntimeError("TYPESAFE_AI_JEV_KEY is not set for this profile")
+    return key

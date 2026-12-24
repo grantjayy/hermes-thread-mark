@@ -2,7 +2,7 @@
 
 ## Title rules
 
-- Marks appear in this order: 🔺 🐌 ⏱️ 🔁 💻. A space separates each mark from the rest of the title.
+- Marks appear in this order: 🔺 🐌 ⏱️ 🔁 💻. The marks and the status touch each other. One space separates them from the title, unless the title starts with its own emoji.
 - The parser accepts an existing ⏱ without its emoji presentation suffix. It deduplicates marks and accepts marks with no spaces between them.
 - The plugin applies words left to right. `clear low` removes all active marks, then adds 🐌. Invalid words leave the title unchanged.
 - A title longer than the store's limit is refused, with no change. Clearing every mark from a title that held only marks leaves the chat untitled.
@@ -12,6 +12,23 @@
 `register_command` adds `/mark` with `busy_policy="dispatch"`, so the host runs it at once while a turn runs. The Discord adapter mirrors it into the slash picker and sends a picked command through the same plugin dispatch as typed text.
 
 The handler receives `session_id` from the host's plugin command dispatch. It reads and writes the title through `gateway.run._gateway_runner_ref().persistence` (`sessions.get_title` and `sessions.set_title`, the store calls behind `/title`). The title write is one compare-and-swap transaction, so a competing rename loses instead of being overwritten. The tests check these integration points against the real gateway.
+
+## Session status
+
+One daemon thread per profile (`worker.py`) runs only in the gateway process that serves the profile. Every two seconds it checks whether `state.db` changed, reads each open titled chat and corrects what differs. A restart or a missed event heals on the next pass. Scheduled jobs, subagents, archived and hidden chats, other platforms and Telegram groups outside `telegram.free_response_chats` are never touched.
+
+- **Working and stopped** come from `session_admissions`, counting only messages from a person. Automatic wakes change nothing until they produce a visible reply.
+- **Open prompts** come from the `on_session_prompt` hooks. A prompt that was open before a plugin reload is not known to the new worker.
+- **The reply** is read by fixed rules first (`judge.marked_status`), then by TypeSafe Jev. The model version and thresholds are pinned together in `judge.py`; check them against real replies before you change either.
+- **Jev failures** show 👀 for an unmarked reply and retry with growing delays.
+- **Outside waits** are a live `hermes-watchers` watch on Slack, Gmail or SMS, or Jev's answer about the last reply.
+- **Titles** are written with one compare-and-swap on the exact title that was read. Provenance is kept, so an automatic title can still improve. A title that would pass the store's limit is left alone.
+- **Pins** older than 90 days without an answer are not made. The plugin records which pins and ⏱️ are its own in `status.sqlite3` in its data directory.
+- **Discord** renames go through the serving bot's adapter, one at a time per thread, with the newest title next. The adapter keeps showing the agent the thread name it already knows, so its cached prompt survives. Archived threads are not renamed.
+
+A Telegram topic keeps its last status while the agent works, because a tool that copies titles to topics would post a line for each rename.
+
+The worker reads these internals, all covered by `tests/test_status.py`: the `sessions`, `messages`, `session_admissions` and `gateway_routing` tables, the session store's holder, the gateway's session authorities, and the Discord adapter's `rename_thread` and `_semantic_thread_renames`.
 
 ## Run the tests
 

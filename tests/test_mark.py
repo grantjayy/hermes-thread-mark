@@ -17,7 +17,7 @@ import yaml
 os.environ.setdefault("HERMES_DISABLE_LAZY_INSTALLS", "1")
 
 PACKAGE = Path(__file__).resolve().parents[1]
-FILES = ("__init__.py", "plugin.yaml", "requirements.txt", "README.md")
+FILES = ("__init__.py", "judge.py", "records.py", "titles.py", "worker.py", "plugin.yaml", "requirements.txt", "README.md")
 
 
 @pytest.fixture
@@ -51,20 +51,21 @@ def _session_store(tmp_path, session_id, title=None, source="local"):
     return store
 
 
-def test_toggle_rules(plugin):
-    m = plugin.module
-    assert m.apply_args("Fix the build", ["top"]) == "🔺 Fix the build"
-    assert m.apply_args("🔺 Fix the build", ["top"]) == "Fix the build"
-    # Fixed order regardless of command order.
-    assert m.apply_args("🔺 Fix", ["repeat", "low"]) == "🔺 🐌 🔁 Fix"
-    assert m.apply_args("🔁 Fix", ["wait"]) == "⏱️ 🔁 Fix"
-    assert m.apply_args("🔺 🐌 ⏱️ 🔁 Fix", ["clear"]) == "Fix"
-    assert m.apply_args("🔁 Fix", ["computer", "top"]) == "🔺 🔁 💻 Fix"
-    assert m.apply_args("Fix", ["clear", "low"]) == "🐌 Fix"
-    # Bare stopwatch without the variation selector, and missing spaces, still parse.
-    assert m.split_name("⏱🔺Fix") == (["wait", "top"], "Fix")
-    assert m.parse_args("TOP, wait") == ["top", "wait"]
-    assert m.parse_args("urgent") is None
+def test_title_format():
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    spec = spec_from_file_location("titles", PACKAGE / "titles.py")
+    t = module_from_spec(spec)
+    spec.loader.exec_module(t)
+    # Marks keep a fixed order, touch each other and come before the status.
+    assert t.compose_title({"repeat", "top"}, "✋", "Fix the build") == "🔺🔁✋ Fix the build"
+    assert t.compose_title((), "", "Fix the build") == "Fix the build"
+    assert t.compose_title((), "✅", "⚠️ Alerts") == "✅⚠️ Alerts"
+    # Titles written with a space after each mark, and a bare stopwatch, still read the same.
+    assert t.split_title("⏱ 🔺 Fix") == (["wait", "top"], "", "Fix")
+    assert t.split_title("⏱️✋ Fix", ours=("✋",)) == (["wait"], "✋", "Fix")
+    # An emoji the person typed is part of their title.
+    assert t.split_title("⚠️ Alerts", ours=("✅",)) == ([], "", "⚠️ Alerts")
 
 
 def test_registers_one_mid_turn_command_and_no_platform_handler(plugin):
@@ -86,7 +87,7 @@ def test_app_chat_marks_the_hermes_title(plugin, tmp_path, monkeypatch):
                                                  session_key="key", platform="local"))
 
     assert mark("top wait") == "Marks: 🔺 top, ⏱️ wait"
-    assert store.sessions.get_title("app-chat") == "🔺 ⏱️ Fix the build"
+    assert store.sessions.get_title("app-chat") == "🔺⏱️ Fix the build"
     assert mark("wait") == "Marks: 🔺 top"
     assert mark("").startswith("Marks: 🔺 top\nUsage:")
     assert mark("urgent").startswith("Usage:")
@@ -137,7 +138,7 @@ def test_discord_mark_changes_only_the_hermes_title(plugin, tmp_path, monkeypatc
     event = MessageEvent(text="/mark repeat top", source=source)
     reply = asyncio.run(runner._hm_run_plugin_handler(plugin.entry["handler"], event, source, entry))
     assert reply == "Marks: 🔺 top, 🔁 repeat"
-    assert store.sessions.get_title("discord-chat") == "🔺 🔁 Weekly report"
+    assert store.sessions.get_title("discord-chat") == "🔺🔁 Weekly report"
     store.close()
 
 
