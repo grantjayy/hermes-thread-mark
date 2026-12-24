@@ -303,6 +303,12 @@ def test_a_pin_the_person_sets_meanwhile_is_theirs(chats):
     assert chats.pinned()
 
 
+def _sibling(chats, name, started_at):
+    """A second session that continues the same parent and was never used again."""
+    chats.sql("INSERT INTO sessions (id, source, parent_session_id, started_at, last_activity_at) VALUES"
+              " (?, 'local', 'chat', ?, 1)", name, started_at)
+
+
 def _compress(chats, old="chat", new="tip"):
     title, pinned = chats.store.sessions.get_title(old), chats.pinned(old)
     chats.now += 1
@@ -310,7 +316,7 @@ def _compress(chats, old="chat", new="tip"):
     chats.add(new, None)
     chats.sql("UPDATE sessions SET parent_session_id = ?, started_at = ?, title = ?, pinned = ? WHERE id = ?",
               old, chats.now, title, pinned, new)
-    assert chats.store.lineage.lineage(new)[-2:] == (old, new)
+    assert chats.store.lineage.chain(old) == (old, new)
 
 
 def test_a_stopped_turn_stays_stopped_when_compression_copies_the_answer_before_it(chats):
@@ -334,6 +340,28 @@ def test_a_middle_piece_of_a_conversation_that_went_on_elsewhere_is_left_alone(c
     assert chats.title("tip") == "✋ Contract review"
     assert chats.store.sessions.get_title("piece") == "Contract review #2"
     assert not chats.pinned("piece")
+
+
+@pytest.mark.parametrize("sibling_first", [True, False])
+def test_two_sessions_that_continue_the_same_parent_are_one_conversation(chats, sibling_first):
+    chats.reply("Approved?")
+    chats.pass_()
+    _compress(chats)
+    _sibling(chats, "piece", chats.now - 1 if sibling_first else chats.now + 1)
+    chats.sql("UPDATE sessions SET last_activity_at = ? WHERE id = 'tip'", chats.now + 2)
+    assert chats.store.lineage.chain("chat") == ("chat", "tip")
+    chats.open = {"chat": ["approval"]}
+    assert chats.title("tip") == "✋ Contract review"
+    assert chats.store.sessions.get_title("piece") is None
+    chats.open = {}
+    chats.reply("✅ Done.", "tip")
+    assert chats.title("tip") == "✅ Contract review"
+    assert not chats.pinned("tip")
+    chats.store.sessions.set_pinned("tip", True)
+    chats.pass_()
+    chats.off()
+    assert chats.pinned("tip")
+    assert chats.records.all() == {}
 
 
 def test_a_mark_right_after_compression_keeps_one_status_and_our_pin(chats, plugin, monkeypatch):  # noqa: F811
@@ -565,14 +593,18 @@ class Thread:
 
     def __init__(self, name):
         self.id, self.name, self.names, self.refuse, self.limit = 777, name, [], False, 100
+        self.lose_answer, self.ours = False, False
 
     async def edit(self, *, name, reason):
         if self.refuse or len(name) > self.limit:
             error = RuntimeError("refused")
             error.status = 429 if self.refuse else 400
             raise error
+        self.ours = True
         self.name = name
         self.names.append(name)
+        if self.lose_answer:
+            raise ConnectionError("the answer got lost")
 
 
 @pytest.fixture
@@ -704,6 +736,96 @@ def test_a_name_the_person_gives_the_thread_after_our_rename_is_theirs(chats, di
     discord_chat.settle()
     discord_chat.settle(chats.off)
     assert discord_chat.thread.name == "✋ Weekly report"
+
+
+def test_a_name_of_ours_that_was_replaced_is_not_ours_when_it_comes_back(chats, discord_chat):
+    chats.reply("✅ Done.", "thread")
+    discord_chat.settle()
+    assert discord_chat.names == ["✅ Weekly report"]
+    chats.store.sessions.set_title("thread", "✅ Quarterly report")
+    discord_chat.thread.name = "✅ Quarterly report"
+    discord_chat.settle()
+    discord_chat.thread.name = "✅ Weekly report"
+    discord_chat.settle(chats.off)
+    assert discord_chat.thread.name == "✅ Weekly report"
+
+
+@pytest.mark.parametrize("retried", [True, False])
+def test_a_rename_whose_answer_got_lost_is_still_cleaned(chats, discord_chat, retried):
+    discord_chat.thread.lose_answer = True
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    discord_chat.thread.lose_answer = False
+    chats.now += 601
+    if retried:
+        discord_chat.settle()
+    discord_chat.replace_worker()
+    discord_chat.settle(chats.off)
+    assert discord_chat.names == ["✋ Weekly report", "Weekly report"]
+    assert chats.records.all() == {}
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, discord_chat, seed):
+    """Refusals, lost answers, reloads and renames by a person in any order: switching off leaves a name of the
+    person alone and replaces a name of ours with the plain title."""
+    import random
+
+    pick, thread, words, count, used = random.Random(seed), discord_chat.thread, "Weekly report", 0, set()
+    plain = {words}
+
+    def look():
+        """The worker looks at the thread when the title changes. Give it that look, so that a name that left and
+        came back in between is not asked of it."""
+        nonlocal count, words
+        thread.refuse = thread.lose_answer = False
+        chats.now += 3601
+        count += 1
+        words = f"Report {count}"
+        plain.add(words)
+        chats.store.sessions.set_title("thread", words)
+        discord_chat.settle()
+
+    for _ in range(40):
+        event = pick.choice(["reply", "reply", "title", "name", "old name", "refuse", "lose", "fine", "reload",
+                             "later", "off", "pass", "pass"])
+        used.add(thread.name)
+        if event == "reply":
+            chats.reply(pick.choice(["✅ Done.", "Approved?", "⏳ Running."]), "thread")
+        elif event == "title":
+            count += 1
+            words = f"Report {count}"
+            plain.add(words)
+            chats.store.sessions.set_title("thread", words)
+        elif event == "name":
+            count += 1
+            thread.name, thread.ours = f"Mine {count}", False
+        elif event == "old name":
+            if chats.on:
+                look()
+            thread.name, thread.ours = pick.choice(sorted(used - {thread.name}) or ["Mine"]), False
+        elif event in ("refuse", "lose", "fine"):
+            thread.refuse, thread.lose_answer = event == "refuse", event == "lose"
+        elif event == "reload":
+            if chats.on:
+                chats.pass_(discord_chat.runner)
+            discord_chat.replace_worker()
+        elif event == "later":
+            chats.now += 3601
+        elif event == "off":
+            chats.off(discord_chat.runner)
+            chats.on = pick.random() < 0.7
+        elif chats.on:
+            chats.pass_(discord_chat.runner)
+    thread.refuse = thread.lose_answer = False
+    theirs = None if thread.ours else thread.name
+    for _ in range(4):
+        chats.now += 3601
+        discord_chat.settle(chats.off)
+    assert chats.store.sessions.get_title("thread") == words
+    # A title that changes while the feature is off is not copied, so ours can be an earlier plain title.
+    assert thread.name in plain if thread.ours else thread.name == theirs
+    assert chats.records.all() == {}
 
 
 def test_a_thread_name_that_already_matched_is_the_persons(chats, discord_chat):

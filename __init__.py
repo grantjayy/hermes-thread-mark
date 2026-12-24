@@ -15,7 +15,7 @@ from typing import Optional
 
 from .records import Record, Records, Written
 from .titles import MARKS, compose_title
-from .worker import Worker
+from .worker import Worker, conversation
 
 logger = logging.getLogger(__name__)
 
@@ -70,8 +70,9 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
     lock = _locks.setdefault(f"session:{session_id}", asyncio.Lock())
     async with lock:
         current = await store.aio.sessions.get_title(session_id) or ""
-        root = next(iter(await store.aio.lineage.lineage(session_id)), session_id)
-        if records is not None and await store.aio.lineage.tip(root) != session_id:
+        lineage = await asyncio.to_thread(conversation, store, session_id)
+        root = lineage[0]
+        if lineage[-1] != session_id:
             records = None  # a middle piece of a conversation that goes on under another id
         record = records.get(root) if records is not None else None
         marks, status, base = (record or Record()).parts(current)

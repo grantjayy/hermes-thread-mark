@@ -194,7 +194,7 @@ class Worker:
         record = self.records.get(chat.root)
         if record is not None:
             return record
-        parent = self.records.get(next(iter(store.lineage.lineage(chat.parent)), "")) if chat.parent else None
+        parent = self.records.get(conversation(store, chat.parent)[0]) if chat.parent else None
         if parent is not None:
             return Record(written=parent.written)  # a branch copied the title only
         return Record(found_wait="wait" in Record().parts(chat.title)[0])
@@ -288,10 +288,10 @@ class Worker:
 
     def _update(self, db: sqlite3.Connection, served: Served, chat_id: str, asked: frozenset[str],
                 outside: set[str]) -> None:
-        lineage = tuple(served.store.lineage.lineage(chat_id)) or (chat_id,)
-        root = lineage[0]
-        if served.store.lineage.tip(root) != chat_id:
+        lineage = conversation(served.store, chat_id)
+        if lineage[-1] != chat_id:
             return  # a middle piece of a conversation that goes on under another id
+        root = lineage[0]
         chat = self._chat(db, chat_id, root)
         if chat is None:
             return
@@ -415,7 +415,9 @@ class Worker:
             return False
         # Asked from Discord: the client's own copy lags behind an edit.
         thread = await client.fetch_channel(int(source.thread_id))
-        names = (await asyncio.to_thread(self.records.get, root) or Record()).thread_names
+        # Ours is only what the thread shows now: a name that was replaced since is not ours if it comes back.
+        names = tuple(name for name in (await asyncio.to_thread(self.records.get, root) or Record()).thread_names
+                      if name == thread.name)[:1]
 
         async def keep(**values: Any) -> None:
             await asyncio.to_thread(self.records.change, root, **values)
@@ -427,11 +429,13 @@ class Worker:
             try:
                 with renames.attempt(thread_id, renames.display_name(thread_id, thread.name), name):
                     await thread.edit(name=name, reason="Hermes chat title")
-            except Exception:
-                await keep(thread_names=names)
+            except Exception as exc:
+                # Only a refusal proves that nothing changed. After a lost answer the next look at the thread tells.
+                if 400 <= (getattr(exc, "status", None) or 0) < 500:
+                    await keep(thread_names=names)
                 raise
 
-        if leave and (thread.archived or thread.name not in names):
+        if leave and (thread.archived or not names):
             await keep(thread_names=())  # closed, or a person renamed it: leave it
             return True
         if thread.archived:  # renaming would bring a closed thread back
@@ -494,6 +498,21 @@ class Worker:
             self.records.drop(root)
             if record.manual_wait:
                 self.records.change(root, manual_wait=True)
+
+
+def conversation(store: Any, chat_id: str) -> tuple[str, ...]:
+    """The sessions compression made of one conversation, first to current. ``lineage.lineage`` walks down by age
+    and can miss the current one when two sessions continue the same parent, so this walks up and takes the chain
+    Hermes itself resumes. *chat_id* is not in it when the conversation goes on elsewhere."""
+    from persistence.sqlite.conversation._store.compression import _is_compression_child_row
+    from persistence.sqlite.conversation._store.sessions import get_session
+
+    holder = store.sessions._store.holder()
+    row, seen = get_session(holder, chat_id), {chat_id}
+    while row and _is_compression_child_row(holder, row) and row["parent_session_id"] not in seen:
+        row = get_session(holder, row["parent_session_id"])
+        seen.add(row["id"])
+    return tuple(store.lineage.chain(row["id"])) if row else (chat_id,)
 
 
 def _flip_pin(store: Any, chat_id: str, pinned: bool) -> bool:
