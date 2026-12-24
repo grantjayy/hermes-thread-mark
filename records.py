@@ -40,14 +40,11 @@ class Record:
     answers: dict[str, float] | None = None
     ask_after: float = 0.0
     ask_failures: int = 0
-    # The session key of the Discord thread that this chat renamed: one chat at a time answers for a thread. What the
-    # thread is called, and by whom, only Discord knows.
-    thread: str = ""
 
     @property
     def idle(self) -> bool:
         """Nothing is known here about the title or the pin: switched off, or not looked at yet."""
-        return replace(self, manual_wait=False, thread="") == Record()
+        return replace(self, manual_wait=False) == Record()
 
     def parts(self, title: str) -> tuple[list[str], str, str]:
         """``(marks, status, base)`` of the chat's current title. A status counts as ours only if this plugin
@@ -76,6 +73,7 @@ class Records:
         self._db = sqlite3.connect(folder / "status.sqlite3", check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA busy_timeout = 5000")
         self._db.execute("CREATE TABLE IF NOT EXISTS records (root TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS threads (key TEXT PRIMARY KEY, names TEXT NOT NULL)")
 
     def get(self, root: str) -> Record | None:
         with self._lock:
@@ -100,19 +98,33 @@ class Records:
                 self._db.execute("COMMIT")
         return record
 
-    def take_thread(self, root: str, key: str) -> None:
-        """From now on this chat answers for the thread's name, not the one that had the thread before /new."""
-        with self._lock:
-            for other, record in self.all().items():
-                if record.thread == key and other != root:
-                    self.change(other, thread="")
-            self.change(root, thread=key)
-
     def forget_chat(self, root: str) -> None:
-        """The title and the pin are the person's again. Kept: their own ⏱️, and that the Discord thread still has
-        a name of ours."""
-        kept = {field.name: field.default for field in fields(Record) if field.name not in ("manual_wait", "thread")}
-        self.change(root, **kept)
+        """The title and the pin are the person's again. Only their own ⏱️ stays known."""
+        kept = {field.name: field.default for field in fields(Record) if field.name != "manual_wait"}
+        if self.change(root, **kept) == Record():
+            self.drop(root)
+
+    def threads(self) -> dict[str, dict[str, str]]:
+        """By session key of the Discord thread: each name of ours it can show, with the name to give back for it."""
+        with self._lock:
+            return {key: json.loads(names) for key, names in self._db.execute("SELECT key, names FROM threads").fetchall()}
+
+    def note_thread(self, key: str, name: str, plain: str) -> None:
+        """Before *name* is sent. The earlier names stay: when this one does not arrive, one of them is shown."""
+        self._keep_thread(key, {**self.threads().get(key, {}), name: plain})
+
+    def settle_thread(self, key: str, name: str, plain: str) -> None:
+        """The thread shows *name*, so no other name of ours is out there."""
+        ours = name in self.threads().get(key, {}) and name != plain
+        self._keep_thread(key, {name: plain} if ours else {})
+
+    def _keep_thread(self, key: str, names: dict[str, str]) -> None:
+        with self._lock:
+            if names:
+                self._db.execute("INSERT OR REPLACE INTO threads VALUES (?, ?)",
+                                 (key, json.dumps(names, ensure_ascii=False)))
+            else:
+                self._db.execute("DELETE FROM threads WHERE key = ?", (key,))
 
     def drop(self, root: str) -> None:
         with self._lock:

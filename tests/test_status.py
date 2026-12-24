@@ -19,6 +19,7 @@ from discord import MessageType
 from test_mark import _session_store, plugin  # noqa: F401 -- fixture
 
 NOW = 1_800_000_000.0
+THREAD_KEY = "agent:main:discord:thread:777:777"
 CALM = {"asks": 0.0, "waiting": 0.0, "outside": 0.0}
 
 
@@ -686,7 +687,7 @@ def discord_chat(chats, monkeypatch):
     from plugins.platforms.discord.adapter_thread_titles import SemanticThreadRenames
 
     chats.add("thread", "Weekly report", source="discord")
-    key = "agent:main:discord:thread:777:777"
+    key = THREAD_KEY
     chats.sql("UPDATE sessions SET session_key = ?, chat_id = '777' WHERE id = 'thread'", key)
     chats.sql("INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) VALUES ('', ?, ?, 1)", key,
               '{"session_id": "thread", "session_key": "%s", "created_at": "2026-12-24T00:00:00",'
@@ -795,7 +796,7 @@ def test_switching_off_right_after_a_rename_still_cleans_the_thread(chats, disco
     chats.pass_(discord_chat.runner)
     discord_chat.settle(chats.off)
     assert discord_chat.names == ["✋ Weekly report", "Weekly report"]
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 def test_a_rename_that_lands_before_a_reload_is_still_cleaned(chats, discord_chat):
@@ -846,7 +847,7 @@ def test_a_name_we_never_managed_to_send_is_the_persons(chats, discord_chat, tro
     discord_chat.replace_worker()
     discord_chat.settle(chats.off)
     assert discord_chat.thread.name == "✋ Weekly report"
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 def test_a_name_replaced_while_the_thread_was_archived_is_not_ours_when_it_comes_back(chats, discord_chat):
@@ -886,14 +887,14 @@ def test_a_reload_waits_for_the_rename_that_is_still_under_way(chats, discord_ch
     chats.reply("Approved?", "thread")
     chats.pass_(discord_chat.runner)
     (_, flying), = chats.worker._renames.values()
-    while not chats.records.get("thread").thread:
+    while "✋ Weekly report" not in chats.records.threads().get(THREAD_KEY, ()):
         time.sleep(0.01)
     chats.reply("✅ Done.", "thread")
     discord_chat.replace_worker()
     step = chats.off if off else chats.pass_
     step(discord_chat.runner)
     ((_, waiting),) = chats.worker._renames.values()
-    assert waiting.result(timeout=5) == 5 and chats.records.get("thread").thread
+    assert waiting.result(timeout=5) == 5 and chats.records.threads()
     thread.trouble = "lose"
     discord_chat.loop.call_soon_threadsafe(thread.gate.set)
     flying.exception(timeout=5)
@@ -922,7 +923,7 @@ def test_a_name_the_person_gives_after_a_failed_rename_stays(chats, discord_chat
     discord_chat.settle()
     discord_chat.settle(chats.off)
     assert discord_chat.thread.name == "Contract deadline Friday"
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 def test_a_replaced_worker_that_cleans_up_late_does_not_undo_the_new_one(chats, discord_chat):
@@ -952,7 +953,7 @@ def test_a_replaced_worker_that_cleans_up_late_does_not_undo_the_new_one(chats, 
     assert discord_chat.thread.name == "✋ Weekly report"
     discord_chat.settle(chats.off)
     assert discord_chat.thread.name == "Weekly report"
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 @pytest.mark.parametrize("person", [True, False])
@@ -965,11 +966,11 @@ def test_a_thread_whose_history_we_cannot_read_is_left_until_we_can(chats, disco
     discord_chat.settle()
     discord_chat.settle(chats.off)
     assert discord_chat.thread.name == name
-    assert bool(chats.records.all()) != person  # a name without a status needs no cleaning, ours is not forgotten
+    assert bool(chats.records.threads()) != person  # a name without a status needs no cleaning, ours is not forgotten
     discord_chat.thread.readable = True
     discord_chat.settle(chats.off, later=3601)
     assert discord_chat.thread.name == ("Contract deadline Friday" if person else "Weekly report")
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 @pytest.mark.parametrize("off", [True, False])
@@ -1032,7 +1033,7 @@ def test_a_name_given_while_the_history_is_read_stays(chats, discord_chat, names
     discord_chat.settle(step, later=601)
     discord_chat.settle(chats.off, later=601)
     assert thread.name == names[-1]
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 def test_a_thread_nobody_renamed_takes_the_title(chats, discord_chat):
@@ -1075,8 +1076,10 @@ def test_marks_while_discord_still_has_to_be_cleaned(chats, plugin, discord_chat
     assert chats.store.sessions.get_title("thread") == left
     discord_chat.thread.trouble, discord_chat.thread.readable = None, True
     discord_chat.settle(chats.off, later=3601)
-    assert chats.store.sessions.get_title("thread") == left == discord_chat.thread.name
+    assert chats.store.sessions.get_title("thread") == left
+    assert discord_chat.thread.name == "Weekly report"  # switched off, /mark changes only the Hermes title
     assert set(chats.records.all()) == ({"thread"} if mark == "wait" else set())
+    assert chats.records.threads() == {}
 
 
 def test_a_chat_without_a_title_still_gets_its_thread_cleaned_later(chats, discord_chat):
@@ -1090,7 +1093,7 @@ def test_a_chat_without_a_title_still_gets_its_thread_cleaned_later(chats, disco
     discord_chat.replace_worker()
     discord_chat.settle(chats.off)
     assert discord_chat.thread.name == "Weekly report"
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 @pytest.mark.parametrize("titled", [True, False])
@@ -1104,14 +1107,14 @@ def test_a_thread_that_new_gave_to_another_chat_is_cleaned(chats, discord_chat, 
     assert discord_chat.thread.name == ("✅ Budget" if titled else "✋ Weekly report")
     discord_chat.settle(chats.off, later=670)
     assert discord_chat.thread.name == ("Budget" if titled else "Weekly report")
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 def _next_chat(chats, title):
     """/new in the thread: Hermes ends the chat and sends the thread to a fresh one."""
     chats.add("next", title, source="discord")
     chats.sql("UPDATE sessions SET session_key = ?, chat_id = '777', parent_session_id = 'thread' WHERE id = 'next'",
-              "agent:main:discord:thread:777:777")
+              THREAD_KEY)
     chats.sql("UPDATE sessions SET end_reason = 'session_reset', ended_at = 1 WHERE id = 'thread'")
     _route_to(chats, "next")
 
@@ -1139,7 +1142,7 @@ def test_the_earlier_chat_leaves_the_thread_to_the_next_one(chats, discord_chat,
         discord_chat.replace_worker()
     discord_chat.settle(chats.off, later=3601)
     assert thread.name == "Budget"
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 def test_the_earlier_chat_leaves_a_name_that_hermes_gave_the_thread(chats, discord_chat):
@@ -1152,7 +1155,7 @@ def test_the_earlier_chat_leaves_a_name_that_hermes_gave_the_thread(chats, disco
     discord_chat.thread.rename("Budget")  # Hermes titles a new thread itself, through the same bot
     discord_chat.settle(chats.off, later=3601)
     assert discord_chat.thread.name == "Budget"
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 def test_a_thread_follows_the_chat_that_comes_back(chats, discord_chat):
@@ -1179,7 +1182,79 @@ def test_a_thread_is_cleaned_while_hermes_still_routes_it_to_the_compressed_sess
     discord_chat.replace_worker()
     discord_chat.settle(chats.off, later=3601)
     assert chats.store.sessions.get_title("tip") == "Weekly report" == discord_chat.thread.name
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
+
+
+@pytest.mark.parametrize("reply", [None, "Approved?"])
+def test_a_warning_sign_of_the_persons_own_stays_on_the_thread(chats, discord_chat, reply):
+    own = "⚠️ Production alerts"
+    chats.store.sessions.set_title("thread", own)
+    discord_chat.thread.rename(own)  # Hermes names a thread through the same bot
+    if reply:
+        chats.reply(reply, "thread")
+    discord_chat.settle()
+    assert discord_chat.thread.name == ("✋" + own if reply else own)
+    chats.store.sessions.set_title("thread", "Budget")
+    discord_chat.replace_worker()
+    discord_chat.settle(chats.off)
+    assert discord_chat.thread.name == own
+    assert chats.records.all() == {} == chats.records.threads()
+
+
+@pytest.mark.parametrize("words", ["Weekly report", "Budget..."])
+@pytest.mark.parametrize("theirs", [True, False])
+def test_the_thread_gets_back_its_own_words_after_new(chats, plugin, discord_chat, monkeypatch, words,  # noqa: F811
+                                                      theirs):
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    chats.store.sessions.set_title("thread", words)
+    if theirs:
+        asyncio.run(plugin.module.mark_session_title("wait", "thread", chats.records))
+    else:
+        _watch(chats, "sms", session_id="thread")
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    assert discord_chat.thread.name == f"⏱️✋ {words}"
+    _next_chat(chats, "Budget review")
+    discord_chat.thread.trouble = "forbidden"
+    chats.reply("✅ Done.", "next")
+    discord_chat.settle()
+    discord_chat.thread.trouble = None
+    discord_chat.replace_worker()
+    discord_chat.settle(chats.off, later=3601)
+    assert discord_chat.thread.name == ("⏱️ " if theirs else "") + words
+    assert chats.records.threads() == {}
+
+
+def test_nothing_new_is_sent_once_switched_off(chats, discord_chat):
+    chats.reply("Approved?", "thread")
+    discord_chat.thread.reading = lambda: setattr(chats, "on", False)  # while the worker reads the history
+    discord_chat.settle()
+    assert discord_chat.names == []
+    discord_chat.settle(chats.off)
+    assert discord_chat.names == []
+    assert chats.records.threads() == {}
+
+
+def test_a_rename_that_cannot_be_noted_is_not_sent(chats, discord_chat, monkeypatch):
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    note = chats.records.note_thread
+
+    def busy(*_):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(chats.records, "note_thread", busy)
+    _next_chat(chats, "Budget")
+    chats.reply("✅ Done.", "next")
+    discord_chat.settle()
+    assert discord_chat.thread.name == "✋ Weekly report"
+    monkeypatch.setattr(chats.records, "note_thread", note)
+    discord_chat.replace_worker()
+    discord_chat.settle(chats.off, later=3601)
+    assert discord_chat.thread.name == "Weekly report"
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 def test_an_archived_thread_is_cleaned_when_it_is_opened_again(chats, discord_chat):
@@ -1191,7 +1266,7 @@ def test_an_archived_thread_is_cleaned_when_it_is_opened_again(chats, discord_ch
     discord_chat.thread.archived = False
     discord_chat.settle(chats.off, later=3601)
     assert discord_chat.thread.name == "Weekly report"
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 def test_records_of_another_version_still_load(chats, plugin, monkeypatch):  # noqa: F811
@@ -1252,7 +1327,7 @@ def test_a_rename_whose_answer_got_lost_is_still_cleaned(chats, discord_chat, re
     discord_chat.replace_worker()
     discord_chat.settle(chats.off)
     assert discord_chat.names == ["✋ Weekly report", "Weekly report"]
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 @pytest.mark.parametrize("seed", range(12))
@@ -1273,17 +1348,26 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
 
     def title(talk):
         emoji = {"top": "🔺", "low": "🐌", "wait": "⏱️"}
-        return f"{''.join(e for m, e in emoji.items() if m in talk.marks)} {talk.words}".strip()
+        marks = "".join(e for m, e in emoji.items() if m in talk.marks)
+        return marks + talk.words if talk.words.startswith("⚠️") else f"{marks} {talk.words}".strip()
 
     def owner(name):
-        return next((talk for words, talk in whose.items() if name.endswith(words)), None)
+        """The words in a name; the longest match, because a person's own ⚠️ belongs to them."""
+        return max((words for words in whose if name.endswith(words)), key=len, default=None)
+
+    look = thread.look
+
+    def looked():  # the worker checks the switch right after its last look
+        nonlocal was_on
+        was_on = chats.on
+        look()
 
     async def edit(*, name, reason):
-        if not chats.on and owner(name) != owner(thread.name):
-            thread.wrong.append(f"{name} of another chat over {thread.name}")
+        if not was_on and owner(name) != owner(thread.name):
+            thread.wrong.append(f"{name} has other words than {thread.name}")
         await send(name=name, reason=reason)
 
-    thread.edit = edit
+    thread.edit, thread.look, waited, was_on = edit, looked, False, True
     # Each run uses a few kinds of events, so that these meet each other often enough to matter.
     kinds = pick.sample([("title",), ("name",), ("old name",), ("refuse", "fine"), ("lose", "fine"),
                          ("offline", "fine"), ("timeout", "fine"), ("lose, then offline", "fine"),
@@ -1299,7 +1383,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
             chats.reply(pick.choice(["✅ Done.", "Approved?", "⏳ Running."]), talk.tip)
         elif event == "title":
             number += 1
-            talk.words, talk.marks = f"Report {number}.", set()
+            talk.words, talk.marks = pick.choice(["Report {}.", "⚠️ Report {}.", "Report {}..."]).format(number), set()
             whose[talk.words] = now
             chats.store.sessions.set_title(talk.tip, talk.words)
             chats.records.change(chats.worker_module.conversation(chats.store, talk.tip)[0],
@@ -1326,6 +1410,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
             thread.archived = event == "archive"
         elif event == "mark":
             mark = pick.choice(["top", "low", "wait", "clear"])
+            waited = waited or mark == "wait"
             asyncio.run(plugin.module.mark_session_title(mark, talk.tip, chats.records))
             talk.marks = set() if mark == "clear" else talk.marks ^ {mark}
         elif event == "watch":
@@ -1381,10 +1466,11 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
     assert [chats.store.sessions.get_title(t.tip) for t in talks] == [title(t) for t in talks]
     if thread.ours:
         assert not any(status in thread.name for status in ("✋", "⏳", "👀", "✅"))
+        assert "⏱️" not in thread.name or waited
         assert owner(thread.name) is not None
     else:
         assert thread.name == theirs
-    assert all(record.idle and not record.thread for record in chats.records.all().values())
+    assert all(record.idle for record in chats.records.all().values()) and chats.records.threads() == {}
     assert len(chats.records.all()) == sum("wait" in t.marks for t in talks)
 
 
@@ -1403,7 +1489,7 @@ def test_switching_off_cleans_the_discord_thread_unless_a_person_renamed_it(chat
     discord_chat.thread.name = renamed or discord_chat.thread.name
     discord_chat.settle(chats.off)
     assert discord_chat.thread.name == left
-    assert chats.records.all() == {}
+    assert chats.records.all() == {} == chats.records.threads()
 
 
 def test_a_telegram_topic_is_not_renamed_while_the_agent_works(chats):
