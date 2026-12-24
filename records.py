@@ -43,6 +43,11 @@ class Record:
     # This plugin renamed the chat's Discord thread. What the thread is called, and by whom, only Discord knows.
     thread: bool = False
 
+    @property
+    def idle(self) -> bool:
+        """Nothing is known here about the title or the pin: switched off, or not looked at yet."""
+        return replace(self, manual_wait=False, thread=False) == Record()
+
     def parts(self, title: str) -> tuple[list[str], str, str]:
         """``(marks, status, base)`` of the chat's current title. A status counts as ours only if this plugin
         wrote it. The apps open a rename with the whole current title, so a new title that still starts with the
@@ -93,6 +98,12 @@ class Records:
             finally:
                 self._db.execute("COMMIT")
         return record
+
+    def forget_chat(self, root: str) -> None:
+        """The title and the pin are the person's again. Kept: their own ⏱️, and that the Discord thread still has
+        a name of ours."""
+        kept = {field.name: field.default for field in fields(Record) if field.name not in ("manual_wait", "thread")}
+        self.change(root, **kept)
 
     def drop(self, root: str) -> None:
         with self._lock:

@@ -75,6 +75,8 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
         if lineage[-1] != session_id:
             records = None  # a middle piece of a conversation that goes on under another id
         record = records.get(root) if records is not None else None
+        if record and record.idle and not record.manual_wait:
+            record = None  # switched off: what the title shows is the person's
         marks, status, base = (record or Record()).parts(current)
         active = set(marks)
         if record and not record.manual_wait:

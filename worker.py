@@ -197,12 +197,13 @@ class Worker:
 
     def _record(self, store: Any, chat: Chat) -> Record:
         record = self.records.get(chat.root)
-        if record is not None:
+        if record is not None and not record.idle:
             return record
-        parent = self.records.get(conversation(store, chat.parent)[0]) if chat.parent else None
+        parent = self.records.get(conversation(store, chat.parent)[0]) if chat.parent and record is None else None
         if parent is not None:
             return Record(written=parent.written)  # a branch copied the title only
-        return Record(found_wait="wait" in Record().parts(chat.title)[0])
+        record = record or Record()
+        return replace(record, found_wait="wait" in record.parts(chat.title)[0] and not record.manual_wait)
 
     @staticmethod
     def _last_reply(db: sqlite3.Connection, store: Any, lineage: tuple[str, ...]) -> Reply | None:
@@ -316,7 +317,8 @@ class Worker:
         status = (NEEDS_YOU if waits else WAITING if working else STOPPED if stopped else judged.status if reply else "")
         auto_wait = judged.outside or not outside.isdisjoint((*lineage, chat.session_key))
         # Only what this pass judged is saved; /mark and the writes below own the other fields.
-        first = {} if self.records.get(root) else {"written": before.written, "found_wait": before.found_wait}
+        stored = self.records.get(root)
+        first = {} if stored and not stored.idle else {"written": before.written, "found_wait": before.found_wait}
         record = self.records.change(
             root, auto_wait=auto_wait, pin_refused=record.pin_refused, reply_at=record.reply_at, marked=record.marked,
             answers=record.answers, ask_after=record.ask_after, ask_failures=record.ask_failures, **first)
@@ -455,9 +457,10 @@ class Worker:
         if thread.name == title:
             return await done()
         now = self.clock()
-        line, ours, read = await _rename_lines(client, thread, now - THREAD_WINDOW_SECONDS)
-        if not read:  # without the right to read the history Discord answers with no messages, not with an error
+        found = await _rename_lines(client, thread, now - THREAD_WINDOW_SECONDS)
+        if found is None:
             return RETRY_MAX_SECONDS
+        line, ours = found
         if line is None:  # never renamed: the name it was made with, which the title replaces
             if leave:
                 return await done()
@@ -467,6 +470,9 @@ class Worker:
             return await done()  # a person named it, and it stays that way
         if len(ours) >= THREAD_RENAMES:
             return ours[THREAD_RENAMES - 1] + THREAD_WINDOW_SECONDS - now
+        # Reading back can take seconds in a long thread, so look at the name once more.
+        if (await client.fetch_channel(int(thread_id))).name != thread.name:
+            return THREAD_RETRY_SECONDS
         if self.stop.is_set():
             return 5.0
         try:
@@ -509,15 +515,13 @@ class Worker:
                     title = self._write_title(served.store, chat, Written(plain, plain, "", base), closed_too=True)
                     if title is None:
                         continue
-                self.records.change(root, written=Written(), trying=Written())
             if record.pinned:
                 _flip_pin(served.store, chat_id, False)
-                self.records.change(root, pinned=False)
+            self.records.forget_chat(root)  # Discord can take long, and /mark must not see the old state meanwhile
             if title and not self._sync_thread(served.runner, chat, title, leave=True):
-                continue  # forgotten once Discord has the plain name
-            self.records.drop(root)
-            if record.manual_wait:
-                self.records.change(root, manual_wait=True)
+                continue
+            if self.records.change(root, thread=False) == Record():
+                self.records.drop(root)
 
 
 def _plain(record: Record, title: str) -> str:
@@ -526,23 +530,28 @@ def _plain(record: Record, title: str) -> str:
     return compose_title([m for m in marks if m != "wait" or record.manual_wait or record.found_wait], "", base)
 
 
-async def _rename_lines(client: Any, thread: Any, since: float) -> tuple[Any, list[float], int]:
+async def _rename_lines(client: Any, thread: Any, since: float) -> tuple[Any, list[float]] | None:
     """Discord writes a line in the thread for each rename, with who did it and the new name. Returns the newest
-    line, however old it is, the times of our bot's lines after *since*, newest first, and how many messages were
-    read."""
+    line, however old it is, and the times of our bot's lines after *since*, newest first. ``None`` when not
+    everything needed for that could be read."""
     from discord import MessageType
 
-    newest, ours, read = None, [], 0
-    async for message in thread.history(limit=None):
-        read += 1
-        at = message.created_at.timestamp()
-        if message.type is MessageType.channel_name_change:
-            newest = newest or message
-            if at > since and message.author.id == client.user.id:
+    newest, ours, last = None, [], None
+    async for last in thread.history(limit=None):
+        at = last.created_at.timestamp()
+        if last.type is MessageType.channel_name_change:
+            newest = newest or last
+            if at > since and last.author.id == client.user.id:
                 ours.append(at)
         if newest is not None and at <= since:
-            break
-    return newest, ours, read
+            return newest, ours
+    # A bot that loses the right to read the history gets an empty page, exactly as at the beginning of the thread.
+    # Only the thread's first message proves that this was the beginning.
+    if last is not None:
+        async for first in thread.history(limit=1, oldest_first=True):
+            if first.id == last.id:
+                return newest, ours
+    return None
 
 
 def conversation(store: Any, chat_id: str) -> tuple[str, ...]:
