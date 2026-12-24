@@ -40,13 +40,14 @@ class Record:
     answers: dict[str, float] | None = None
     ask_after: float = 0.0
     ask_failures: int = 0
-    # This plugin renamed the chat's Discord thread. What the thread is called, and by whom, only Discord knows.
-    thread: bool = False
+    # The session key of the Discord thread that this chat renamed: one chat at a time answers for a thread. What the
+    # thread is called, and by whom, only Discord knows.
+    thread: str = ""
 
     @property
     def idle(self) -> bool:
         """Nothing is known here about the title or the pin: switched off, or not looked at yet."""
-        return replace(self, manual_wait=False, thread=False) == Record()
+        return replace(self, manual_wait=False, thread="") == Record()
 
     def parts(self, title: str) -> tuple[list[str], str, str]:
         """``(marks, status, base)`` of the chat's current title. A status counts as ours only if this plugin
@@ -98,6 +99,14 @@ class Records:
             finally:
                 self._db.execute("COMMIT")
         return record
+
+    def take_thread(self, root: str, key: str) -> None:
+        """From now on this chat answers for the thread's name, not the one that had the thread before /new."""
+        with self._lock:
+            for other, record in self.all().items():
+                if record.thread == key and other != root:
+                    self.change(other, thread="")
+            self.change(root, thread=key)
 
     def forget_chat(self, root: str) -> None:
         """The title and the pin are the person's again. Kept: their own ⏱️, and that the Discord thread still has

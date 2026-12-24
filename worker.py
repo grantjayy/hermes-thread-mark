@@ -23,7 +23,7 @@ from typing import Any, NamedTuple
 
 from .judge import ask_jev, marked_status, needs_jev, verdict
 from .records import Record, Records, Written
-from .titles import NEEDS_YOU, STOPPED, TO_READ, WAITING, compose_title
+from .titles import DONE, NEEDS_YOU, STOPPED, TO_READ, WAITING, compose_title, split_title
 
 logger = logging.getLogger(__name__)
 
@@ -386,8 +386,8 @@ class Worker:
 
     def _sync_thread(self, served: Served, chat: Chat, title: str, *, leave: bool = False) -> bool:
         """Give the Discord thread this title, one rename at a time, the newest title next. With *leave* (switched
-        off) only a name of ours is replaced. True when nothing is left to do; what cannot be done or checked now
-        stays open and is tried again."""
+        off) only our status is taken off its name. True when nothing is left to do; what cannot be done or checked
+        now stays open and is tried again."""
         root, target = chat.root, (title, leave)
         if (flying := self._renames.get(root)) is not None:
             tried, future = flying
@@ -404,7 +404,9 @@ class Worker:
                     failures += 1
                 self._later[root] = (tried, failures, self.clock() + wait)
         record = self.records.get(root)
-        if record is None or leave and not record.thread or self._named.get(root) == target:
+        if record is None or leave and not record.thread:
+            return True
+        if self._named.get(root) == target and record.thread:
             return True
         tried, _, after = self._later.get(root, (None, 0, 0.0))
         if tried == target and self.clock() < after:
@@ -412,20 +414,18 @@ class Worker:
         if not leave and not title:
             return True
         entry = self._route(chat.session_key)
-        if entry and entry["session_id"] != chat.id:  # /new gave the thread to another chat
-            heir = self.records.get(conversation(served.store, entry["session_id"])[0])
-            if not leave or heir and heir.thread:
-                return True
+        if entry and not leave and conversation(served.store, entry["session_id"])[0] != root:
+            return True  # /new gave the thread to another chat
         loop = getattr(served.runner, "_gateway_loop", None)
-        if not title or entry is None or loop is None:
+        if entry is None or loop is None:
             self._later[root] = (target, 0, self.clock() + THREAD_RETRY_SECONDS)
             return False
         self._named.pop(root, None)
         self._renames[root] = (target, asyncio.run_coroutine_threadsafe(
-            self._rename_thread(served.runner, entry, root, title, leave), loop))
+            self._rename_thread(served.runner, entry, chat, title, leave), loop))
         return False
 
-    async def _rename_thread(self, runner: Any, entry: dict[str, Any], root: str, title: str, leave: bool) -> float:
+    async def _rename_thread(self, runner: Any, entry: dict[str, Any], chat: Chat, title: str, leave: bool) -> float:
         """Rename through the bot that serves the thread. Returns the seconds until another try, 0 when done.
 
         Everything about the thread's name is read from Discord each time, because a request that failed can have
@@ -440,7 +440,7 @@ class Worker:
         if any(task.get_name() == label for task in asyncio.all_tasks()):
             return 5.0
         asyncio.current_task().set_name(label)
-        client = getattr(adapter, "_client", None)
+        client, root = getattr(adapter, "_client", None), chat.root
         if client is None:
             return 60.0
 
@@ -448,7 +448,7 @@ class Worker:
             if self.stop.is_set():
                 return 5.0
             if leave:
-                await asyncio.to_thread(self.records.change, root, thread=False)
+                await asyncio.to_thread(self.records.change, root, thread="")
             return 0.0
 
         async def edit(name: str) -> None:
@@ -457,11 +457,16 @@ class Worker:
             with renames.attempt(thread_id, renames.display_name(thread_id, thread.name), name):
                 await thread.edit(name=name, reason="Hermes chat title")
 
-        await asyncio.to_thread(self.records.change, root, thread=True)
+        if not leave:
+            await asyncio.to_thread(self.records.take_thread, root, chat.session_key)
+        elif not (await asyncio.to_thread(self.records.get, root) or Record()).thread:
+            return 0.0  # another chat has taken the thread over
         # Asked from Discord: the client's own copy lags behind an edit.
         thread = await client.fetch_channel(int(thread_id))
         if thread.archived:  # renaming would bring a closed thread back
             return RETRY_MAX_SECONDS
+        if leave:
+            title = _without_status(thread.name, title)
         if thread.name == title:
             return await done()
         now = self.clock()
@@ -528,8 +533,20 @@ class Worker:
             self.records.forget_chat(root)  # Discord can take long, and /mark must not see the old state meanwhile
             if not self._sync_thread(served, chat, title, leave=True):
                 continue
-            if self.records.change(root, thread=False) == Record():
+            if self.records.change(root, thread="") == Record():
                 self.records.drop(root)
+
+
+def _without_status(name: str, title: str) -> str:
+    """The thread's name without what this plugin added. It keeps its own words, whichever chat they came from: after
+    /new or a rename the *title* of the chat at hand can be another one. With the same words the title is the name."""
+    marks, status, words = split_title(name, (NEEDS_YOU, WAITING, TO_READ, DONE, STOPPED))
+    if not status and "wait" not in marks:
+        return name
+    titled = split_title(title)[2]
+    if words and (words == titled or words.endswith("...") and titled.startswith(words[:-3])):
+        return title
+    return compose_title([m for m in marks if m != "wait"], "", words) or name
 
 
 def _plain(record: Record, title: str) -> str:

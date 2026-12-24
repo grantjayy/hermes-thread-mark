@@ -321,6 +321,8 @@ def _compress(chats, old="chat", new="tip"):
     chats.add(new, None)
     chats.sql("UPDATE sessions SET parent_session_id = ?, started_at = ?, title = ?, pinned = ? WHERE id = ?",
               old, chats.now, title, pinned, new)
+    chats.sql("UPDATE sessions SET (source, session_key, chat_id) = (SELECT source, session_key, chat_id FROM sessions"
+              " WHERE id = ?) WHERE id = ?", old, new)
     assert chats.store.lineage.chain(old) == (old, new)
 
 
@@ -730,10 +732,10 @@ def discord_chat(chats, monkeypatch):
 
     yield SimpleNamespace(runner=runner, replace_worker=replace_worker, settle=settle, names=thread.names,
                           thread=thread, adapter=adapter, loop=loop)
-    assert thread.wrong == []
     loop.call_soon_threadsafe(loop.stop)
     runner_thread.join()
     loop.close()
+    assert thread.wrong == []
 
 
 def test_a_discord_thread_follows_the_title_but_not_each_working_turn(chats, discord_chat):
@@ -963,7 +965,7 @@ def test_a_thread_whose_history_we_cannot_read_is_left_until_we_can(chats, disco
     discord_chat.settle()
     discord_chat.settle(chats.off)
     assert discord_chat.thread.name == name
-    assert chats.records.all()  # not forgotten
+    assert bool(chats.records.all()) != person  # a name without a status needs no cleaning, ours is not forgotten
     discord_chat.thread.readable = True
     discord_chat.settle(chats.off, later=3601)
     assert discord_chat.thread.name == ("Contract deadline Friday" if person else "Weekly report")
@@ -1087,9 +1089,6 @@ def test_a_chat_without_a_title_still_gets_its_thread_cleaned_later(chats, disco
     discord_chat.thread.readable = True
     discord_chat.replace_worker()
     discord_chat.settle(chats.off)
-    assert discord_chat.thread.name == "✋ Weekly report"  # nothing to call it yet
-    chats.store.sessions.set_title("thread", "Weekly report")
-    discord_chat.settle(chats.off, later=3601)
     assert discord_chat.thread.name == "Weekly report"
     assert chats.records.all() == {}
 
@@ -1098,16 +1097,88 @@ def test_a_chat_without_a_title_still_gets_its_thread_cleaned_later(chats, disco
 def test_a_thread_that_new_gave_to_another_chat_is_cleaned(chats, discord_chat, titled):
     chats.reply("Approved?", "thread")
     discord_chat.settle()
-    chats.add("next", "Budget" if titled else None, source="discord")
-    key = "agent:main:discord:thread:777:777"
-    chats.sql("UPDATE sessions SET session_key = ?, chat_id = '777' WHERE id = 'next'", key)
-    chats.sql("UPDATE gateway_routing SET entry_json = json_set(entry_json, '$.session_id', 'next')")
+    _next_chat(chats, "Budget" if titled else None)
     if titled:
         chats.reply("✅ Done.", "next")
     discord_chat.settle()
     assert discord_chat.thread.name == ("✅ Budget" if titled else "✋ Weekly report")
     discord_chat.settle(chats.off, later=670)
     assert discord_chat.thread.name == ("Budget" if titled else "Weekly report")
+    assert chats.records.all() == {}
+
+
+def _next_chat(chats, title):
+    """/new in the thread: Hermes ends the chat and sends the thread to a fresh one."""
+    chats.add("next", title, source="discord")
+    chats.sql("UPDATE sessions SET session_key = ?, chat_id = '777', parent_session_id = 'thread' WHERE id = 'next'",
+              "agent:main:discord:thread:777:777")
+    chats.sql("UPDATE sessions SET end_reason = 'session_reset', ended_at = 1 WHERE id = 'thread'")
+    _route_to(chats, "next")
+
+
+def _route_to(chats, session_id):
+    chats.sql("UPDATE gateway_routing SET entry_json = json_set(entry_json, '$.session_id', ?)", session_id)
+
+
+@pytest.mark.parametrize("reload", [True, False])
+@pytest.mark.parametrize("held", ["archived", "unreadable"])
+def test_the_earlier_chat_leaves_the_thread_to_the_next_one(chats, discord_chat, held, reload):
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    thread = discord_chat.thread
+    thread.archived, thread.readable = held == "archived", held != "unreadable"
+    discord_chat.settle(chats.off)
+    thread.archived, thread.readable = False, True
+    _next_chat(chats, "Budget")
+    chats.on = True
+    chats.reply("✅ Done.", "next")
+    discord_chat.settle()
+    assert thread.name == "✅ Budget"
+    discord_chat.settle(chats.off, later=670)
+    if reload:
+        discord_chat.replace_worker()
+    discord_chat.settle(chats.off, later=3601)
+    assert thread.name == "Budget"
+    assert chats.records.all() == {}
+
+
+def test_the_earlier_chat_leaves_a_name_that_hermes_gave_the_thread(chats, discord_chat):
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    discord_chat.thread.archived = True
+    discord_chat.settle(chats.off)
+    discord_chat.thread.archived = False
+    _next_chat(chats, "Budget")
+    discord_chat.thread.rename("Budget")  # Hermes titles a new thread itself, through the same bot
+    discord_chat.settle(chats.off, later=3601)
+    assert discord_chat.thread.name == "Budget"
+    assert chats.records.all() == {}
+
+
+def test_a_thread_follows_the_chat_that_comes_back(chats, discord_chat):
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    _next_chat(chats, "Budget")
+    chats.reply("✅ Done.", "next")
+    discord_chat.settle(later=670)
+    assert discord_chat.thread.name == "✅ Budget"
+    _route_to(chats, "thread")  # /resume
+    discord_chat.settle(later=670)
+    assert discord_chat.thread.name == "✋ Weekly report"
+
+
+@pytest.mark.parametrize("archived", [True, False])
+def test_a_thread_is_cleaned_while_hermes_still_routes_it_to_the_compressed_session(chats, discord_chat, archived):
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    discord_chat.thread.archived = archived
+    _compress(chats, "thread", "tip")
+    discord_chat.settle(chats.off)
+    _route_to(chats, "tip")
+    discord_chat.thread.archived = False
+    discord_chat.replace_worker()
+    discord_chat.settle(chats.off, later=3601)
+    assert chats.store.sessions.get_title("tip") == "Weekly report" == discord_chat.thread.name
     assert chats.records.all() == {}
 
 
@@ -1187,42 +1258,78 @@ def test_a_rename_whose_answer_got_lost_is_still_cleaned(chats, discord_chat, re
 @pytest.mark.parametrize("seed", range(12))
 def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin, discord_chat, monkeypatch,  # noqa: F811
                                                                    seed):
-    """Refusals, lost answers, half-read histories, reloads, marks and renames by a person in any order: switching
-    off leaves a name of the person alone, replaces a name of ours with the plain title, and gives the Hermes title
-    back at once, however long Discord takes."""
+    """Refusals, lost answers, half-read histories, reloads, /new, /resume, compression, marks and renames by a
+    person in any order: switching off leaves a name of the person alone, takes our status off the thread without
+    bringing back the name of an earlier chat, and gives the Hermes titles back at once."""
     import random
 
     import gateway.run as gateway_run
 
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
-    pick, thread, words, number, used = random.Random(seed), discord_chat.thread, "Weekly report", 0, set()
-    marks, plain = set(), set()
+    pick, thread, number, used, send = random.Random(seed), discord_chat.thread, 0, set(), discord_chat.thread.edit
+    # The conversations that had the thread, the one that has it, and which conversation used which words.
+    talks, now = [SimpleNamespace(tip="thread", words="Weekly report", marks=set())], 0
+    whose = {"Weekly report": 0}
 
-    def title():
+    def title(talk):
         emoji = {"top": "🔺", "low": "🐌", "wait": "⏱️"}
-        now = f"{''.join(e for m, e in emoji.items() if m in marks)} {words}".strip()
-        plain.add(now)
-        return now
+        return f"{''.join(e for m, e in emoji.items() if m in talk.marks)} {talk.words}".strip()
 
-    title()
-    for _ in range(40):
-        event = pick.choice(["reply", "reply", "title", "name", "old name", "refuse", "lose", "offline", "timeout",
-                             "lose, then offline", "forbidden", "unreadable", "cut", "readable", "chatter", "fine", "during",
-                             "mark", "mark", "watch", "reload", "later", "off", "pass", "pass", "pass"])
+    def owner(name):
+        return next((talk for words, talk in whose.items() if name.endswith(words)), None)
+
+    async def edit(*, name, reason):
+        if not chats.on and owner(name) != owner(thread.name):
+            thread.wrong.append(f"{name} of another chat over {thread.name}")
+        await send(name=name, reason=reason)
+
+    thread.edit = edit
+    # Each run uses a few kinds of events, so that these meet each other often enough to matter.
+    kinds = pick.sample([("title",), ("name",), ("old name",), ("refuse", "fine"), ("lose", "fine"),
+                         ("offline", "fine"), ("timeout", "fine"), ("lose, then offline", "fine"),
+                         ("forbidden", "fine"), ("unreadable", "readable"), ("cut", "readable"), ("chatter",),
+                         ("during",), ("mark",), ("mark", "watch"), ("reload",), ("new",), ("new", "resume"),
+                         ("compress", "adopt"), ("archive", "open")], 4)
+    events = ["reply", "reply", "later", "later", "off", "on", "pass", "pass", "pass", *(e for k in kinds for e in k)]
+    for _ in range(60):
+        event = pick.choice(events)
         used.add(thread.name)
+        talk = talks[now]
         if event == "reply":
-            chats.reply(pick.choice(["✅ Done.", "Approved?", "⏳ Running."]), "thread")
+            chats.reply(pick.choice(["✅ Done.", "Approved?", "⏳ Running."]), talk.tip)
         elif event == "title":
             number += 1
-            words, marks = f"Report {number}", set()
-            chats.store.sessions.set_title("thread", words)
-            chats.records.change("thread", manual_wait=False, found_wait=False)
+            talk.words, talk.marks = f"Report {number}.", set()
+            whose[talk.words] = now
+            chats.store.sessions.set_title(talk.tip, talk.words)
+            chats.records.change(chats.worker_module.conversation(chats.store, talk.tip)[0],
+                                 manual_wait=False, found_wait=False)
+        elif event == "new":
+            number += 1
+            talks.append(SimpleNamespace(tip=f"new{number}", words=f"Talk {number}.", marks=set()))
+            now = len(talks) - 1
+            whose[talks[now].words] = now
+            chats.add(talks[now].tip, talks[now].words, source="discord")
+            chats.sql("UPDATE sessions SET (session_key, chat_id) = (SELECT session_key, chat_id FROM sessions"
+                      " WHERE id = 'thread') WHERE id = ?", talks[now].tip)
+            _route_to(chats, talks[now].tip)
+        elif event == "resume":
+            now = pick.randrange(len(talks))
+            _route_to(chats, talks[now].tip)
+        elif event == "compress":  # Hermes moves the route to the new session a moment later
+            number += 1
+            _compress(chats, talk.tip, f"tip{number}")
+            talk.tip = f"tip{number}"
+        elif event == "adopt":
+            _route_to(chats, talk.tip)
+        elif event in ("archive", "open"):
+            thread.archived = event == "archive"
         elif event == "mark":
             mark = pick.choice(["top", "low", "wait", "clear"])
-            asyncio.run(plugin.module.mark_session_title(mark, "thread", chats.records))
-            marks = set() if mark == "clear" else marks ^ {mark}
+            asyncio.run(plugin.module.mark_session_title(mark, talk.tip, chats.records))
+            talk.marks = set() if mark == "clear" else talk.marks ^ {mark}
         elif event == "watch":
-            _watch(chats, "sms", pick.choice(["watching", "finished"]), session_id="thread")
+            _watch(chats, "sms", pick.choice(["watching", "finished"]), session_id=talk.tip)
         elif event == "name":
             number += 1
             thread.name = f"Mine {number}"
@@ -1250,25 +1357,35 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
         elif event == "later":
             chats.now += 3601
         elif event == "off":
+            chats.on = False
             chats.off(discord_chat.runner)
-            assert chats.store.sessions.get_title("thread") == title()
-            chats.on = pick.random() < 0.5
+            assert [chats.store.sessions.get_title(t.tip) for t in talks] == [title(t) for t in talks]
+        elif event == "on":
+            chats.on = True
         else:
             (chats.pass_ if chats.on else chats.off)(discord_chat.runner)
-        title()
+            if pick.random() < 0.7:  # Discord answers before the next event
+                for _, future in list(chats.worker._renames.values()):
+                    future.exception(timeout=5)
         if not chats.on:
-            assert chats.store.sessions.get_title("thread") == title(), event
+            assert [chats.store.sessions.get_title(t.tip) for t in talks] == [title(t) for t in talks], event
     thread.trouble, thread.readable, thread.cut, thread.reading = None, True, None, lambda: None
+    thread.archived, chats.on = False, False
+    _route_to(chats, talks[now].tip)
     for _, future in list(chats.worker._renames.values()):
         future.exception(timeout=5)
     theirs = None if thread.ours else thread.name
     for _ in range(4):
         chats.now += 3601
         discord_chat.settle(chats.off)
-    assert chats.store.sessions.get_title("thread") == title()
-    # A title that changes while the feature is off is not copied, so ours can be an earlier plain title.
-    assert thread.name in plain if thread.ours else thread.name == theirs
-    assert set(chats.records.all()) == ({"thread"} if "wait" in marks else set())
+    assert [chats.store.sessions.get_title(t.tip) for t in talks] == [title(t) for t in talks]
+    if thread.ours:
+        assert not any(status in thread.name for status in ("✋", "⏳", "👀", "✅"))
+        assert owner(thread.name) is not None
+    else:
+        assert thread.name == theirs
+    assert all(record.idle and not record.thread for record in chats.records.all().values())
+    assert len(chats.records.all()) == sum("wait" in t.marks for t in talks)
 
 
 def test_a_thread_name_that_already_matched_is_the_persons(chats, discord_chat):
