@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import NamedTuple
@@ -111,20 +112,26 @@ class Records:
 
     def note_thread(self, key: str, name: str, plain: str) -> None:
         """Before *name* is sent. The earlier names stay: when this one does not arrive, one of them is shown."""
-        self._keep_thread(key, {**self.threads().get(key, {}), name: plain})
+        self.change_thread(key, lambda names: {**names, name: plain})
 
     def settle_thread(self, key: str, name: str, plain: str) -> None:
-        """The thread shows *name*, so no other name of ours is out there."""
-        ours = name in self.threads().get(key, {}) and name != plain
-        self._keep_thread(key, {name: plain} if ours else {})
+        """The thread shows *name*, so no other name of ours is out there. A name of ours stays noted also when there
+        is nothing to take off: who set its ⏱️ can change while the name stays the same. No *name*: none is ours."""
+        self.change_thread(key, lambda names: {name: plain} if name in names else {})
 
-    def _keep_thread(self, key: str, names: dict[str, str]) -> None:
+    def change_thread(self, key: str, change: Callable[[dict[str, str]], dict[str, str]]) -> None:
         with self._lock:
-            if names:
-                self._db.execute("INSERT OR REPLACE INTO threads VALUES (?, ?)",
-                                 (key, json.dumps(names, ensure_ascii=False)))
-            else:
-                self._db.execute("DELETE FROM threads WHERE key = ?", (key,))
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                before = self.threads().get(key, {})
+                names = change(before)
+                if names and names != before:
+                    self._db.execute("INSERT OR REPLACE INTO threads VALUES (?, ?)",
+                                     (key, json.dumps(names, ensure_ascii=False)))
+                elif not names and before:
+                    self._db.execute("DELETE FROM threads WHERE key = ?", (key,))
+            finally:
+                self._db.execute("COMMIT")
 
     def drop(self, root: str) -> None:
         with self._lock:

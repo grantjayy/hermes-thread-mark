@@ -1227,6 +1227,102 @@ def test_the_thread_gets_back_its_own_words_after_new(chats, plugin, discord_cha
     assert chats.records.threads() == {}
 
 
+@pytest.mark.parametrize("first", ["person", "watch"])
+@pytest.mark.parametrize("mark", ["wait", "clear"])
+def test_a_wait_that_changes_hands_is_taken_off_the_thread(chats, plugin, discord_chat, monkeypatch, first,  # noqa: F811
+                                                           mark):
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+
+    def toggle(name):
+        asyncio.run(plugin.module.mark_session_title(name, "thread", chats.records))
+
+    if first == "person":
+        toggle("wait")
+    _watch(chats, "sms", session_id="thread")
+    discord_chat.settle()
+    assert discord_chat.thread.name == "⏱️ Weekly report"
+    if first == "watch":
+        toggle("wait")
+        discord_chat.settle()
+    toggle(mark)  # theirs goes, the watch still holds the same emoji
+    discord_chat.settle(later=601)
+    discord_chat.replace_worker()
+    discord_chat.settle(chats.off, later=601)
+    assert chats.store.sessions.get_title("thread") == "Weekly report" == discord_chat.thread.name
+    assert chats.records.all() == {} == chats.records.threads()
+
+
+def test_a_wait_the_person_takes_back_during_a_turn_goes_when_switched_off(chats, plugin, discord_chat,  # noqa: F811
+                                                                           monkeypatch):
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    asyncio.run(plugin.module.mark_session_title("wait", "thread", chats.records))
+    _watch(chats, "sms", session_id="thread")
+    discord_chat.settle()
+    chats.turn("started", session_id="thread")
+    discord_chat.settle()
+    asyncio.run(plugin.module.mark_session_title("wait", "thread", chats.records))
+    discord_chat.settle(chats.off, later=601)
+    assert chats.store.sessions.get_title("thread") == "Weekly report" == discord_chat.thread.name
+    assert chats.records.threads() == {}
+
+
+@pytest.mark.parametrize("mark", ["top", None])
+def test_a_title_of_only_emoji_does_not_replace_the_name_of_a_thread(chats, plugin, discord_chat, monkeypatch,  # noqa: F811
+                                                                     mark):
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    discord_chat.thread.rename("Weekly report")
+    chats.store.sessions.set_title("thread", None)
+    asyncio.run(plugin.module.mark_session_title("top", "thread", chats.records))
+    _watch(chats, "sms", session_id="thread")
+    chats.pass_()
+    if not mark:
+        asyncio.run(plugin.module.mark_session_title("clear", "thread", chats.records))
+    assert chats.store.sessions.get_title("thread") == ("🔺⏱️" if mark else "⏱️")
+    discord_chat.settle(later=601)
+    discord_chat.settle(chats.off, later=601)
+    assert discord_chat.names == []
+    assert chats.store.sessions.get_title("thread") == ("🔺" if mark else None)
+
+
+@pytest.mark.parametrize("end", ["names off", "archived"])
+def test_a_rename_that_ended_does_not_keep_the_worker_busy(chats, discord_chat, monkeypatch, end):
+    worker = chats.worker
+    chats.reply("Approved?", "thread")
+    chats.pass_(discord_chat.runner)
+    for _, future in worker._renames.values():
+        future.result(timeout=5)
+    if end == "archived":
+        chats.store.sessions.set_archived("thread", True)
+    else:
+        discord_chat.settle()
+        worker.discord_names = lambda: False
+        discord_chat.settle(later=601)
+    passes, sweep, until = [], worker.sweep, chats.now + 60
+
+    def counted(*args):
+        passes.append(chats.now)
+        sweep(*args)
+
+    def tick(seconds):
+        chats.now += seconds
+        return chats.now > until
+
+    monkeypatch.setattr(worker, "sweep", counted)
+    monkeypatch.setattr(worker, "_served", lambda: chats.served(discord_chat.runner))
+    monkeypatch.setattr(worker.stop, "wait", tick)
+    thread = threading.Thread(target=worker.run)  # as in the gateway: it sets the profile for its own thread
+    thread.start()
+    thread.join(20)
+    assert not thread.is_alive()
+    assert len(passes) <= 3
+
+
 def test_nothing_new_is_sent_once_switched_off(chats, discord_chat):
     chats.reply("Approved?", "thread")
     discord_chat.thread.reading = lambda: setattr(chats, "on", False)  # while the worker reads the history
@@ -1374,7 +1470,9 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
                          ("forbidden", "fine"), ("unreadable", "readable"), ("cut", "readable"), ("chatter",),
                          ("during",), ("mark",), ("mark", "watch"), ("reload",), ("new",), ("new", "resume"),
                          ("compress", "adopt"), ("archive", "open")], 4)
-    events = ["reply", "reply", "later", "later", "off", "on", "pass", "pass", "pass", *(e for k in kinds for e in k)]
+    # Without replies there is no status, and a wait emoji is all that a name of ours can have.
+    replies = ["reply", "reply"] if pick.random() < 0.7 else ["mark", "watch"]
+    events = [*replies, "later", "later", "off", "on", "pass", "pass", "pass", *(e for k in kinds for e in k)]
     for _ in range(60):
         event = pick.choice(events)
         used.add(thread.name)
@@ -1459,6 +1557,12 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
     _route_to(chats, talks[now].tip)
     for _, future in list(chats.worker._renames.values()):
         future.exception(timeout=5)
+    copied = pick.random() < 0.5  # everything works once more before it is switched off
+    if copied:
+        chats.on = True
+        for _ in range(3):
+            chats.now += 3601
+            discord_chat.settle()
     theirs = None if thread.ours else thread.name
     for _ in range(4):
         chats.now += 3601
@@ -1468,6 +1572,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
         assert not any(status in thread.name for status in ("✋", "⏳", "👀", "✅"))
         assert "⏱️" not in thread.name or waited
         assert owner(thread.name) is not None
+        assert not copied or thread.name == title(talks[now])
     else:
         assert thread.name == theirs
     assert all(record.idle for record in chats.records.all().values()) and chats.records.threads() == {}

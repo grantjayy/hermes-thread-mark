@@ -23,7 +23,7 @@ from typing import Any, NamedTuple
 
 from .judge import ask_jev, marked_status, needs_jev, verdict
 from .records import Record, Records, Written
-from .titles import NEEDS_YOU, STOPPED, TO_READ, WAITING, compose_title
+from .titles import NEEDS_YOU, STOPPED, TO_READ, WAITING, compose_title, split_title
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +144,7 @@ class Worker:
         return not self.stop.is_set() and self.enabled()
 
     def sweep(self, db: sqlite3.Connection, served: Served, asked: frozenset[str] | None = None) -> None:
+        self._collect_renames()
         asked = self._asked(served.authority) if asked is None else asked
         outside = self._outside_watches()
         titled = [r["id"] for r in db.execute(f"SELECT id FROM sessions WHERE {_ELIGIBLE} AND title IS NOT NULL")]
@@ -333,8 +334,12 @@ class Worker:
         self._pin(served.store, chat, record, waits or bool(chat.title) and (
             status == NEEDS_YOU and age < OLD_SECONDS
             or status == TO_READ and age < READ_PIN_SECONDS and chat.read_at <= record.reply_at))
-        if chat.source == "discord" and chat.title and not busy and self.discord_names():
-            self._sync_thread(served, chat.session_key, chat.title, _plain(self.records.get(root), chat.title), root)
+        if chat.source == "discord":
+            self._note_wait(self.records.get(root), chat)
+        if chat.source == "discord" and not busy and self.discord_names():
+            record = self.records.get(root)
+            if record.parts(chat.title)[2]:  # a title of only emoji belongs to an untitled chat
+                self._sync_thread(served, chat.session_key, chat.title, _plain(record, chat.title), root)
 
     # Writing
 
@@ -386,18 +391,31 @@ class Worker:
 
     def _clean_threads(self, served: Served) -> None:
         """Give each Discord thread that still shows a name of ours the plain one."""
+        self._collect_renames()
         for key in self.records.threads():
             self._sync_thread(served, key)
 
-    def _sync_thread(self, served: Served, key: str, title: str = "", plain: str = "", root: str = "") -> None:
-        """Give the Discord thread the title of the chat *root*, one rename at a time, the newest title next. *plain*
-        is that title without what this plugin added. Without a title the thread gets back the plain name of what it
-        shows. What cannot be done or checked now is tried again."""
-        target = (title, plain)
-        if (flying := self._renames.get(key)) is not None:
-            tried, future = flying
+    def _note_wait(self, record: Record, chat: Chat) -> None:
+        """Who set the ⏱️ can change while the thread keeps its name, for example during a turn. The name to give
+        back keeps it only while it is the person's."""
+        base = record.parts(chat.title)[2]
+
+        def change(names: dict[str, str]) -> dict[str, str]:
+            for name, plain in list(names.items()):
+                marks, _, words = split_title(plain)
+                if words and words == base and "wait" in split_title(name)[0]:
+                    theirs = {"wait"} if record.manual_wait or record.found_wait else set()
+                    names = {**names, name: compose_title({*marks} - {"wait"} | theirs, "", words)}
+            return names
+
+        if base:
+            self.records.change_thread(chat.session_key, change)
+
+    def _collect_renames(self) -> None:
+        """Take in the renames that ended, also of a thread that no chat asks about any more."""
+        for key, (tried, future) in list(self._renames.items()):
             if not future.done():
-                return
+                continue
             del self._renames[key]
             failures = self._later.pop(key, (None, 0, 0.0))[1]
             error = future.exception()
@@ -411,6 +429,14 @@ class Worker:
                     wait = min(THREAD_RETRY_SECONDS * 2 ** failures, RETRY_MAX_SECONDS)
                     failures += 1
                 self._later[key] = (tried, failures, self.clock() + wait)
+
+    def _sync_thread(self, served: Served, key: str, title: str = "", plain: str = "", root: str = "") -> None:
+        """Give the Discord thread the title of the chat *root*, one rename at a time, the newest title next. *plain*
+        is that title without what this plugin added. Without a title the thread gets back the plain name of what it
+        shows. What cannot be done or checked now is tried again."""
+        target = (title, plain)
+        if key in self._renames:
+            return
         if self._named.get(key) == target if title else key not in self.records.threads():
             return
         tried, _, after = self._later.get(key, (None, 0, 0.0))
@@ -447,7 +473,7 @@ class Worker:
             return 60.0
 
         async def shows(name: str) -> float:
-            await asyncio.to_thread(self.records.settle_thread, key, name, name if giving_back else plain)
+            await asyncio.to_thread(self.records.settle_thread, key, "" if giving_back else name, plain)
             return 0.0
 
         async def edit(name: str) -> float:
@@ -527,6 +553,7 @@ class Worker:
                         continue
             if record.pinned:
                 _flip_pin(served.store, chat_id, False)
+            self._note_wait(record, chat)
             self.records.forget_chat(root)
         self._clean_threads(served)
 
