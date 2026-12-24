@@ -40,9 +40,10 @@ class Record:
     answers: dict[str, float] | None = None
     ask_after: float = 0.0
     ask_failures: int = 0
-    # The title the Discord thread shows, and whether this plugin put it there.
-    thread_name: str = ""
-    thread_ours: bool = False
+    # The title the Discord thread was last given, and the exact names there that are this plugin's: written
+    # before an edit is sent, so a rename that lands during a reload or a crash is still known.
+    thread_title: str = ""
+    thread_names: tuple[str, ...] = ()
 
     def parts(self, title: str) -> tuple[list[str], str, str]:
         """``(marks, status, base)`` of the chat's current title. A status counts as ours only if this plugin
@@ -56,51 +57,47 @@ class Record:
 
 def _load(data: str) -> Record:
     values = json.loads(data)
-    return Record(**{**values, "written": Written(*values["written"]), "trying": Written(*values["trying"])})
+    return Record(**{**values, "written": Written(*values["written"]), "trying": Written(*values["trying"]),
+                     "thread_names": tuple(values["thread_names"])})
 
 
 class Records:
+    """One record per conversation, by the id of its first session: compression gives a chat new ids, never a new
+    root. The file is the only copy, because a plugin reload overlaps the old worker with the new one."""
+
     def __init__(self, folder: Path) -> None:
         folder.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._db = sqlite3.connect(folder / "status.sqlite3", check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA busy_timeout = 5000")
-        self._db.execute("CREATE TABLE IF NOT EXISTS records (session_id TEXT PRIMARY KEY, data TEXT NOT NULL)")
-        # This process is the file's only writer, so reads never touch the disk.
-        self._known = {sid: _load(data) for sid, data in self._db.execute("SELECT session_id, data FROM records")}
+        self._db.execute("CREATE TABLE IF NOT EXISTS records (root TEXT PRIMARY KEY, data TEXT NOT NULL)")
 
-    def get(self, session_id: str) -> Record | None:
-        return self._known.get(session_id)
+    def get(self, root: str) -> Record | None:
+        with self._lock:
+            row = self._db.execute("SELECT data FROM records WHERE root = ?", (root,)).fetchone()
+        return _load(row[0]) if row else None
 
     def all(self) -> dict[str, Record]:
         with self._lock:
-            return dict(self._known)
+            return {root: _load(data) for root, data in self._db.execute("SELECT root, data FROM records").fetchall()}
 
-    def put(self, session_id: str, record: Record) -> Record:
+    def change(self, root: str, **values: object) -> Record:
+        """Change only the named fields, so /mark, the worker and a Discord rename never undo each other's."""
         with self._lock:
-            if self._known.get(session_id) != record:
-                self._db.execute("INSERT OR REPLACE INTO records VALUES (?, ?)",
-                                 (session_id, json.dumps(asdict(record), ensure_ascii=False)))
-                self._known[session_id] = record
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                before = self.get(root)
+                record = replace(before or Record(), **values)
+                if record != before:
+                    self._db.execute("INSERT OR REPLACE INTO records VALUES (?, ?)",
+                                     (root, json.dumps(asdict(record), ensure_ascii=False)))
+            finally:
+                self._db.execute("COMMIT")
         return record
 
-    def change(self, session_id: str, **values: object) -> Record:
-        """Change only the named fields, so /mark and the worker never undo each other's."""
+    def drop(self, root: str) -> None:
         with self._lock:
-            return self.put(session_id, replace(self.get(session_id) or Record(), **values))
-
-    def move(self, old: str, new: str) -> None:
-        """Compression gave the chat a new id: exactly one record owns its title and pin."""
-        with self._lock:
-            record = self._known.get(old)
-            if record is not None and new not in self._known:
-                self.put(new, record)
-            self.drop(old)
-
-    def drop(self, session_id: str) -> None:
-        with self._lock:
-            self._db.execute("DELETE FROM records WHERE session_id = ?", (session_id,))
-            self._known.pop(session_id, None)
+            self._db.execute("DELETE FROM records WHERE root = ?", (root,))
 
     def close(self) -> None:
         with self._lock:

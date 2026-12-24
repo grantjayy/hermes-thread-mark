@@ -70,7 +70,10 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
     lock = _locks.setdefault(f"session:{session_id}", asyncio.Lock())
     async with lock:
         current = await store.aio.sessions.get_title(session_id) or ""
-        record = records.get(session_id) if records is not None else None
+        root = next(iter(await store.aio.lineage.lineage(session_id)), session_id)
+        if records is not None and await store.aio.lineage.tip(root) != session_id:
+            records = None  # a middle piece of a conversation that goes on under another id
+        record = records.get(root) if records is not None else None
         marks, status, base = (record or Record()).parts(current)
         active = set(marks)
         if record and not record.manual_wait:
@@ -96,7 +99,7 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
             if record and record.written.title:
                 changed["written"] = Written(new_title, new_title, status, base)
             if changed:
-                records.change(session_id, **changed)
+                records.change(root, **changed)
         return describe(wanted)
 
 

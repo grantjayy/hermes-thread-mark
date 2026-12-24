@@ -25,7 +25,8 @@ One daemon thread per profile (`worker.py`) runs only in the gateway process tha
 - **What is a reply** follows Hermes's own display rules (`read_display_message` and the compaction projection).
 - **Titles** are written with one compare-and-swap on the exact title that was read. Provenance is kept, so an automatic title can still improve. A title without room for the status stays as the person wrote it. A renamed title that still starts with the status the plugin wrote counts as an edit of the words behind it, because the apps open a rename with the whole title.
 - **Pins** are not made for a question older than 90 days. An untitled chat is pinned only while a prompt is open.
-- **Records** in `status.sqlite3` in the plugin's data directory hold the titles, pins and thread names the plugin set. Switching off uses them, also for the Discord thread, unless a person renamed it.
+- **One record per conversation**, by the id of its first session, because compression gives a chat new ids. Only the current end of a conversation gets a status.
+- **Records** in `status.sqlite3` in the plugin's data directory hold the titles, pins and exact thread names the plugin set. A thread name is recorded before it is sent. Switching off uses them, also for the Discord thread, unless a person renamed it.
 - **Discord** renames go through the serving bot's client, one at a time per thread, with the newest title next. The adapter keeps showing the agent the thread name it already knows, so its cached prompt survives. Archived threads are not renamed. The full title is tried first and shortened only when Discord refuses it.
 
 A Telegram topic keeps its last status while the agent works, because a tool that copies titles to topics would post a line for each rename.

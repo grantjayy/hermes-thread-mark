@@ -303,14 +303,51 @@ def test_a_pin_the_person_sets_meanwhile_is_theirs(chats):
     assert chats.pinned()
 
 
-def _compress(chats):
-    title = chats.store.sessions.get_title("chat")
-    pinned = chats.pinned()
-    chats.sql("UPDATE sessions SET end_reason = 'compression', ended_at = ?, title = NULL WHERE id = 'chat'", chats.now)
-    chats.add("tip", None)
-    chats.sql("UPDATE sessions SET parent_session_id = 'chat', started_at = ?, title = ?, pinned = ? WHERE id = 'tip'",
-              chats.now + 1, title, pinned)
-    assert chats.store.lineage.lineage("tip") == ("chat", "tip")
+def _compress(chats, old="chat", new="tip"):
+    title, pinned = chats.store.sessions.get_title(old), chats.pinned(old)
+    chats.now += 1
+    chats.sql("UPDATE sessions SET end_reason = 'compression', ended_at = ?, title = NULL WHERE id = ?", chats.now, old)
+    chats.add(new, None)
+    chats.sql("UPDATE sessions SET parent_session_id = ?, started_at = ?, title = ?, pinned = ? WHERE id = ?",
+              old, chats.now, title, pinned, new)
+    assert chats.store.lineage.lineage(new)[-2:] == (old, new)
+
+
+def test_a_stopped_turn_stays_stopped_when_compression_copies_the_answer_before_it(chats):
+    last = chats.reply("✅ Done.")
+    chats.turn("terminal", "interrupted", mark=last)
+    chats.sql("INSERT INTO messages (session_id, role, content, timestamp) SELECT session_id, role, content, timestamp"
+              " FROM messages WHERE id = ?", last)
+    assert chats.title() == "⚠️ Contract review"
+    chats.reply("✅ Done.")
+    assert chats.title() == "✅ Contract review"
+
+
+def test_a_middle_piece_of_a_conversation_that_went_on_elsewhere_is_left_alone(chats):
+    _compress(chats)
+    chats.sql("INSERT INTO sessions (id, source, title, parent_session_id, started_at, last_activity_at)"
+              " VALUES ('piece', 'discord', 'Contract review #2', 'chat', ?, ?)", chats.now - 1, chats.now - 1)
+    chats.reply("Approved?", "piece")
+    chats.reply("Approved?", "tip")
+    chats.sql("UPDATE sessions SET last_activity_at = ? WHERE id = 'tip'", chats.now + 1)
+    assert chats.store.lineage.tip("chat") == "tip"
+    assert chats.title("tip") == "✋ Contract review"
+    assert chats.store.sessions.get_title("piece") == "Contract review #2"
+    assert not chats.pinned("piece")
+
+
+def test_a_mark_right_after_compression_keeps_one_status_and_our_pin(chats, plugin, monkeypatch):  # noqa: F811
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    chats.reply("Approved?")
+    chats.pass_()
+    _compress(chats)
+    asyncio.run(plugin.module.mark_session_title("wait", "tip", chats.records))
+    assert chats.title("tip") == "⏱️✋ Contract review"
+    chats.reply("✅ Done.", "tip")
+    assert chats.title("tip") == "⏱️✅ Contract review"
+    assert not chats.pinned("tip")
 
 
 def test_after_compression_the_new_transcript_follows_the_same_queue(chats):
@@ -551,7 +588,11 @@ def discord_chat(chats, monkeypatch):
               ' "updated_at": "2026-12-24T00:00:00", "platform": "discord", "origin": {"platform": "discord",'
               ' "chat_id": "777", "chat_type": "thread", "thread_id": "777"}}' % key)
     thread = Thread("Please write the weekly report for")
-    adapter = SimpleNamespace(_client=SimpleNamespace(get_channel=lambda _id: thread),
+
+    async def fetch(_id):
+        return SimpleNamespace(name=thread.name, archived=thread.archived, edit=thread.edit)
+
+    adapter = SimpleNamespace(_client=SimpleNamespace(fetch_channel=fetch),
                               _semantic_thread_renames=SemanticThreadRenames())
     loop = asyncio.new_event_loop()
     runner_thread = threading.Thread(target=loop.run_forever)
@@ -566,7 +607,17 @@ def discord_chat(chats, monkeypatch):
                 assert isinstance(future, Future)
                 future.exception(timeout=5)
 
-    yield SimpleNamespace(runner=runner, settle=settle, names=thread.names, thread=thread, adapter=adapter)
+    def replace_worker():
+        """What a plugin reload does: a new worker on the same file, while the old one's rename may still land."""
+        old = chats.worker
+        old.stop.set()
+        chats.records = type(chats.records)(chats.tmp_path / "data")
+        chats.worker = chats.worker_module.Worker(
+            home=chats.home, root=chats.home, records=chats.records, enabled=lambda: chats.on, jev_key=lambda: "key",
+            redact=lambda text: text, telegram_groups=lambda: frozenset(), ask=chats._ask, clock=lambda: chats.now)
+        return old
+
+    yield SimpleNamespace(runner=runner, replace_worker=replace_worker, settle=settle, names=thread.names, thread=thread, adapter=adapter)
     loop.call_soon_threadsafe(loop.stop)
     runner_thread.join()
     loop.close()
@@ -618,6 +669,10 @@ def test_the_longest_title_is_only_cut_when_discord_refuses_it(chats, discord_ch
     discord_chat.thread.limit = 99
     discord_chat.settle()
     assert discord_chat.names[1].endswith("x...")
+    discord_chat.thread.limit = 100
+    chats.store.sessions.set_title("thread", title.replace("2026", "2028"))
+    discord_chat.settle()
+    assert discord_chat.names[2].endswith("2028")
 
 
 def test_switching_off_right_after_a_rename_still_cleans_the_thread(chats, discord_chat):
@@ -626,6 +681,29 @@ def test_switching_off_right_after_a_rename_still_cleans_the_thread(chats, disco
     discord_chat.settle(chats.off)
     assert discord_chat.names == ["✋ Weekly report", "Weekly report"]
     assert chats.records.all() == {}
+
+
+def test_a_rename_that_lands_before_a_reload_is_still_cleaned(chats, discord_chat):
+    chats.reply("Approved?", "thread")
+    chats.pass_(discord_chat.runner)
+    (flying,) = chats.worker._renames.values()
+    assert flying[1].result(timeout=5)
+    discord_chat.replace_worker()
+    discord_chat.settle(chats.off)
+    assert discord_chat.names == ["✋ Weekly report", "Weekly report"]
+
+
+def test_a_name_the_person_gives_the_thread_after_our_rename_is_theirs(chats, discord_chat):
+    chats.records.change("thread", thread_title="x")
+    chats.store.sessions.set_title("thread", "Weekly report")
+    chats.turn("terminal", "completed", session_id="thread")
+    discord_chat.settle()
+    assert discord_chat.names == ["Weekly report"]
+    discord_chat.thread.name = "✋ Weekly report"
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    discord_chat.settle(chats.off)
+    assert discord_chat.thread.name == "✋ Weekly report"
 
 
 def test_a_thread_name_that_already_matched_is_the_persons(chats, discord_chat):
@@ -703,3 +781,83 @@ def test_the_gateway_still_has_what_the_worker_reads():
     assert all(name in inspect.getsource(LiveSession) for name in ("self.controls", "event_stream"))
     assert "self.sessions" in inspect.getsource(SessionAuthority)
     assert "_semantic_thread_renames" in inspect.getsource(DiscordAdapter)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugin, monkeypatch, seed):  # noqa: F811
+    """Whatever happens in whatever order, switching off gives back what the person set themselves."""
+    import random
+
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    pick = random.Random(seed)
+    # What the person set: the words, their marks, and whether they pinned it.
+    words, marks, theirs, tip, count = "Contract review", set(), False, "chat", 0
+
+    def split():
+        return (chats.records.get("chat") or chats.worker_module.Record()).parts(chats.store.sessions.get_title(tip))
+
+    for _ in range(60):
+        event = pick.choice(["reply", "reply", "turn", "stop", "ask", "rename", "edit", "mark", "pin", "compress",
+                             "watch", "off", "on", "reload", "day", "pass", "pass", "pass"])
+        if event == "reply":
+            chats.answers = {name: pick.random() for name in CALM}
+            chats.reply(pick.choice(["✅ Done.", "Approved?", "Which one?", "⏳ Running.", "[SILENT]"]), tip)
+        elif event == "turn":
+            chats.turn("started")
+        elif event == "stop":
+            chats.turn("terminal", "interrupted", mark=10**9)
+        elif event == "ask":
+            chats.open = {} if chats.open else {"chat": ["approval"]}
+        elif event == "rename":
+            count += 1
+            words, marks = f"Lease {count}", set()
+            chats.store.sessions.set_title(tip, words)
+            chats.records.change("chat", manual_wait=False, found_wait=False)
+        elif event == "edit":  # the words behind the emoji, as the apps' rename box offers them
+            title = chats.store.sessions.get_title(tip)
+            if title.endswith(words):
+                count += 1
+                chats.store.sessions.set_title(tip, title.removesuffix(words) + f"Edited {count}")
+                words = f"Edited {count}"
+        elif event == "mark":
+            mark = pick.choice(["top", "low", "wait", "clear"])
+            asyncio.run(plugin.module.mark_session_title(mark, tip, chats.records))
+            marks = set() if mark == "clear" else marks ^ {mark}
+        elif event == "pin":
+            now = chats.pinned(tip)
+            chats.store.sessions.set_pinned(tip, not now)
+            theirs = not now
+            chats.pass_() if chats.on else None  # an unpin and pin between two passes cannot be told apart
+        elif event == "compress":
+            count += 1
+            _compress(chats, tip, f"tip{count}")
+            tip = f"tip{count}"
+        elif event == "watch":
+            _watch(chats, "sms", pick.choice(["watching", "finished"]), session_id=tip)
+        elif event in ("off", "on"):
+            chats.on = event == "on"
+            if not chats.on:
+                chats.off()
+        elif event == "reload":
+            chats.records.close()
+            chats.records = type(chats.records)(chats.tmp_path / "data")
+            chats.worker.records = chats.records
+        elif event == "day":
+            chats.now += 90_000
+        if event == "pass" and chats.on:
+            chats.pass_()
+            title, (_, _, base) = chats.store.sessions.get_title(tip), split()
+            assert base == words, (event, title)
+            assert sum(title.count(s) for s in ("✋", "⏳", "👀", "✅", "⚠️")) <= 1, title
+            before = chats.records.all()
+            chats.pass_()
+            assert (chats.store.sessions.get_title(tip), chats.records.all()) == (title, before)
+        if theirs:
+            assert chats.pinned(tip), event
+    chats.off()
+    emoji = {"top": "🔺", "low": "🐌", "wait": "⏱️"}
+    prefix = "".join(emoji[m] for m in ("top", "low", "wait") if m in marks)
+    assert chats.store.sessions.get_title(tip) == f"{prefix} {words}".strip()
+    assert chats.pinned(tip) == theirs
