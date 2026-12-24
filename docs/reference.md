@@ -22,10 +22,11 @@ One daemon thread per profile (`worker.py`) runs only in the gateway process tha
 - **The reply** is the newest one the person can see: hidden drafts, undone turns, silent wakes and the partial text of a stopped turn are never read. Fixed rules (`judge.marked_status`) decide first, then TypeSafe Jev. The model version and thresholds are pinned together in `judge.py`; check them against real replies before you change either.
 - **Jev failures** show 👀 for an unmarked reply and retry with growing delays. After each answer the worker reads the chat again, so an archive, a rename, a pin or a switch-off in between wins.
 - **Outside waits** are a live `hermes-watchers` watch on Slack, Gmail or SMS, or Jev's answer about the last reply.
-- **Titles** are written with one compare-and-swap on the exact title that was read. Provenance is kept, so an automatic title can still improve. A title without room for the status stays as the person wrote it.
+- **What is a reply** follows Hermes's own display rules (`read_display_message` and the compaction projection).
+- **Titles** are written with one compare-and-swap on the exact title that was read. Provenance is kept, so an automatic title can still improve. A title without room for the status stays as the person wrote it. A renamed title that still starts with the status the plugin wrote counts as an edit of the words behind it, because the apps open a rename with the whole title.
 - **Pins** are not made for a question older than 90 days. An untitled chat is pinned only while a prompt is open.
 - **Records** in `status.sqlite3` in the plugin's data directory hold the titles, pins and thread names the plugin set. Switching off uses them, also for the Discord thread, unless a person renamed it.
-- **Discord** renames go through the serving bot's client, one at a time per thread, with the newest title next. The adapter keeps showing the agent the thread name it already knows, so its cached prompt survives. Archived threads are not renamed. Discord allows 100 characters.
+- **Discord** renames go through the serving bot's client, one at a time per thread, with the newest title next. The adapter keeps showing the agent the thread name it already knows, so its cached prompt survives. Archived threads are not renamed. The full title is tried first and shortened only when Discord refuses it.
 
 A Telegram topic keeps its last status while the agent works, because a tool that copies titles to topics would post a line for each rename.
 

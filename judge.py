@@ -26,7 +26,9 @@ _HAND_LINE = re.compile(r"^\W*✋", re.M)
 _WAITING_LINE = re.compile(r"\*\*Waiting on")
 _MAY_WAIT_OUTSIDE = re.compile(
     r"\b(wait|await|repl(y|ies|ied)|respon[ds]|hear|get back|confirm|sign|review|look(s|ing)? into|ow(e|es|ed)\b|delay"
-    r"|pending|until|once|still|not yet|hasn't|haven't|expect|vendor|support|lawyer|carrier|they|their)", re.I)
+    r"|pending|until|once|still|not yet|hasn['’]t|haven['’]t|expect|approv|must|ha(s|ve) to|needs? to|before"
+    r"|vendor|support|lawyer|attorney|carrier|customer|client|landlord|tenant|team|agent|seller|buyer|insur"
+    r"|they|their|he|she|him|her)", re.I)
 
 QUESTIONS = {
     "asks": {

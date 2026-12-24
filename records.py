@@ -40,12 +40,14 @@ class Record:
     answers: dict[str, float] | None = None
     ask_after: float = 0.0
     ask_failures: int = 0
-    # The title last given to the Discord thread.
+    # The title the Discord thread shows, and whether this plugin put it there.
     thread_name: str = ""
+    thread_ours: bool = False
 
     def parts(self, title: str) -> tuple[list[str], str, str]:
         """``(marks, status, base)`` of the chat's current title. A status counts as ours only if this plugin
-        wrote it, also when the person then edited the words behind it."""
+        wrote it. The apps open a rename with the whole current title, so a new title that still starts with the
+        status we wrote is an edit of the words behind it."""
         for ours in (self.trying, self.written):
             if ours.title and ours.title == title:
                 return split_title(title)[0], ours.status, ours.base
@@ -86,6 +88,14 @@ class Records:
         """Change only the named fields, so /mark and the worker never undo each other's."""
         with self._lock:
             return self.put(session_id, replace(self.get(session_id) or Record(), **values))
+
+    def move(self, old: str, new: str) -> None:
+        """Compression gave the chat a new id: exactly one record owns its title and pin."""
+        with self._lock:
+            record = self._known.get(old)
+            if record is not None and new not in self._known:
+                self.put(new, record)
+            self.drop(old)
 
     def drop(self, session_id: str) -> None:
         with self._lock:
