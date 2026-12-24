@@ -13,8 +13,8 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from .records import Records
-from .titles import MARKS, compose_title, split_title
+from .records import Record, Records, Written
+from .titles import MARKS, compose_title
 from .worker import Worker
 
 logger = logging.getLogger(__name__)
@@ -52,7 +52,7 @@ def describe(active: set[str]) -> str:
 async def mark_session_title(raw_args: str, session_id: str, records: Optional[Records] = None) -> str:
     """Toggle marks on the Hermes title of *session_id*, through the store ``/title`` writes.
 
-    With *records* (session status is on), a ⏱️ that status set is not the person's mark: ``wait`` toggles
+    With *records* (session status was used here), a ⏱️ that status set is not the person's mark: ``wait`` toggles
     their own, and the emoji stays while either holds.
     """
     from gateway.run import _gateway_runner_ref
@@ -71,10 +71,10 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
     async with lock:
         current = await store.aio.sessions.get_title(session_id) or ""
         record = records.get(session_id) if records is not None else None
-        marks, status, base = split_title(current, record.ours if record else ())
+        marks, status, base = (record or Record()).parts(current)
         active = set(marks)
         if record and not record.manual_wait:
-            active.discard("wait")
+            active.discard("wait")  # session status set this one
         if not words:
             return describe(active) + "\n" + USAGE
         wanted = toggle(active, words)
@@ -92,7 +92,11 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
                 return f"Could not change the chat title: {exc}"
             logger.info("hermes-thread-mark: session %s retitled %r -> %r", session_id, current, new_title)
         if records is not None:
-            records.change(session_id, manual_wait="wait" in wanted)
+            changed = {"manual_wait": "wait" in wanted} if {"wait", "clear"} & set(words) else {}
+            if record and record.written.title:
+                changed["written"] = Written(new_title, new_title, status, base)
+            if changed:
+                records.change(session_id, **changed)
         return describe(wanted)
 
 
@@ -123,7 +127,7 @@ def register(ctx) -> None:
         from gateway.session_context import get_session_env
 
         return await mark_session_title(raw_args, session_id or get_session_env("HERMES_SESSION_ID", ""),
-                                        records if records is not None and enabled() else None)
+                                        records)
 
     ctx.register_command("mark", handle_text_command, DESCRIPTION, args_hint=ARGS_HINT, busy_policy="dispatch")
     if records is None:
@@ -137,11 +141,8 @@ def register(ctx) -> None:
 
     worker = Worker(home=home, root=root, records=records, enabled=enabled, jev_key=lambda: _jev_key(home),
                     redact=lambda text: ctx.redact_text(text, force=True), telegram_groups=telegram_groups)
-    ctx.register_hook("on_session_prompt", worker.prompt_opened)
-    ctx.register_hook("on_session_prompt_settled", worker.prompt_settled)
-    stop = threading.Event()
-    ctx.on_unload(stop.set)
-    threading.Thread(target=worker.run, args=(stop,), name="session-status", daemon=True).start()
+    ctx.on_unload(worker.stop.set)
+    threading.Thread(target=worker.run, name="session-status", daemon=True).start()
 
 
 def _jev_key(home: Path) -> str:

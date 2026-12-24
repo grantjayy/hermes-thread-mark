@@ -24,7 +24,9 @@ _DECISIONS = re.compile(r"^#+\s*\**(Your )?Decisions?( needed)?\b", re.M | re.I)
 _APPROVED = re.compile(r"Approved\?\W*$")
 _HAND_LINE = re.compile(r"^\W*✋", re.M)
 _WAITING_LINE = re.compile(r"\*\*Waiting on")
-_MAY_WAIT_OUTSIDE = re.compile(r"\b(wait|await|repl(y|ies|ied)|respon[ds]|hear back|get back|confirm|sign|review)", re.I)
+_MAY_WAIT_OUTSIDE = re.compile(
+    r"\b(wait|await|repl(y|ies|ied)|respon[ds]|hear|get back|confirm|sign|review|look(s|ing)? into|ow(e|es|ed)\b|delay"
+    r"|pending|until|once|still|not yet|hasn't|haven't|expect|vendor|support|lawyer|carrier|they|their)", re.I)
 
 QUESTIONS = {
     "asks": {
@@ -90,9 +92,11 @@ def marked_status(reply: str) -> str:
     return DONE if text.startswith(DONE) else ""
 
 
-def may_wait_outside(reply: str) -> bool:
-    """Whether a reply that states its own status still needs the question about an outside wait."""
-    return _MAY_WAIT_OUTSIDE.search(reply) is not None
+def needs_jev(marked: str, reply: str) -> bool:
+    """A reply that states its own status is only asked about when it may describe an outside wait."""
+    if marked == STOPPED:
+        return False
+    return marked in ("", WAITING) or _MAY_WAIT_OUTSIDE.search(reply) is not None
 
 
 def ask_jev(reply: str, key: str) -> dict[str, float]:

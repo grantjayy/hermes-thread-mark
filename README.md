@@ -30,7 +30,7 @@ plugins:
         session_status: true
 ```
 
-Reload the plugin or restart the gateway after you turn it on for the first time. Turning it off takes effect at once: the plugin removes the emoji and pins it added and nothing else.
+Reload the plugin or restart the gateway after you turn it on for the first time. Turning it off takes effect at once: the plugin removes the emoji, pins and thread names it added and nothing else.
 
 ## How it works
 
@@ -59,7 +59,7 @@ Session status puts one emoji behind your marks, for example `⏱️✋ Contract
 
 ⏱️ also appears by itself while the chat waits on a person or company outside, and leaves when that ends. A ⏱️ you set with `/mark wait` stays until you remove it.
 
-✋ chats are pinned until they stop needing you, 👀 chats until you open them or a day passes. A pin you set, and a chat you unpin, stay as you left them. Discord threads get the same name as the chat, except while the agent works on your message, because every rename leaves a line in the thread.
+✋ chats are pinned until they stop needing you, 👀 chats until you open them or a day passes. A pin you set, and a chat you unpin, stay as you left them. Discord threads get the same name as the chat, except while the agent works on your message, because every rename leaves a line in the thread. Archived threads keep their name.
 
 **Privacy:** most states come from the reply's own markers. Replies without one, and replies that may describe an outside wait, are sent to [TypeSafe](https://typesafe.ai) after Hermes redacts credentials. See the [reference](docs/reference.md#session-status).
 

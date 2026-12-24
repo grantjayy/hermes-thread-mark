@@ -2,6 +2,3 @@ name: hermes-thread-mark
 kind: standalone
 version: 3.0.0
 description: "/mark toggles priority emoji at the front of the Hermes chat title. Optional session status keeps the title, pin and Discord thread name showing who acts next."
-provides_hooks:
-  - on_session_prompt
-  - on_session_prompt_settled

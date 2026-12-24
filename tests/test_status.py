@@ -28,13 +28,16 @@ class Chats:
         self.now, self.answers, self.asked, self.sent = NOW, dict(CALM), [], []
         self.store = _session_store(tmp_path, "chat", "Contract review")
         self.worker = self.worker_module.Worker(
-            home=self.home, root=self.home, records=self.records, enabled=lambda: True, jev_key=lambda: "key",
+            home=self.home, root=self.home, records=self.records, enabled=lambda: self.on, jev_key=lambda: "key",
             redact=lambda text: text, telegram_groups=lambda: frozenset({"-100"}), ask=self._ask,
             clock=lambda: self.now)
         self.reader = self.worker._read_only(self.home / "state.db")
+        self.on, self.open, self.during_jev = True, {}, None
 
     def _ask(self, text, key):
         self.asked.append(text)
+        if self.during_jev:
+            self.during_jev()
         if isinstance(self.answers, Exception):
             raise self.answers
         return self.answers
@@ -46,10 +49,11 @@ class Chats:
     def add(self, session_id, title, source="local"):
         _session_store(self.tmp_path, session_id, title, source=source).close()
 
-    def reply(self, text, session_id="chat"):
+    def reply(self, text, session_id="chat", **columns):
         self.now += 1
-        return self.sql("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'assistant', ?, ?)",
-                        session_id, text, self.now)
+        columns = {"session_id": session_id, "role": "assistant", "content": text, "timestamp": self.now, **columns}
+        return self.sql(f"INSERT INTO messages ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+                        *columns.values())
 
     def turn(self, status, outcome=None, principal="uid:1000", mark=0, session_id="chat"):
         self.sql("UPDATE session_admissions SET status = 'terminal', outcome = 'completed'"
@@ -61,8 +65,17 @@ class Chats:
                  " transcript_mark) VALUES (?, ?, ?, ?, '[]', '{}', '', 'queue', ?, ?, 1, 1, ?)",
                  name, name, principal, session_id, status, outcome, mark)
 
+    def served(self, runner=None):
+        live = {owner: SimpleNamespace(controls=SimpleNamespace(waiting_kinds=lambda kinds=kinds: kinds),
+                                       event_stream=None) for owner, kinds in self.open.items()}
+        return self.worker_module.Served(runner, SimpleNamespace(sessions=live), self.store)
+
     def pass_(self, runner=None):
-        self.worker.sweep(self.reader, runner, self.store)
+        self.worker.sweep(self.reader, self.served(runner))
+
+    def off(self, runner=None):
+        self.on = False
+        self.worker.restore(self.reader, self.served(runner))
 
     def title(self, session_id="chat"):
         self.pass_()
@@ -163,10 +176,110 @@ def test_a_stopped_turn_shows_until_the_next_reply(chats):
 
 def test_an_open_approval_needs_the_person(chats):
     chats.turn("started")
-    chats.worker.prompt_opened(session_id="chat", prompt_id="p1", kind="approval")
+    chats.open = {"chat": ["approval"]}
     assert chats.title() == "✋ Contract review"
-    chats.worker.prompt_settled(session_id="chat", prompt_id="p1", reason="settled")
+    assert chats.pinned()
+    chats.open = {"chat": []}
     assert chats.title() == "⏳ Contract review"
+    assert not chats.pinned()
+
+
+def test_an_untitled_chat_is_pinned_only_while_it_asks(chats):
+    chats.add("new", None)
+    chats.reply("Approved?", "new")
+    chats.pass_()
+    assert not chats.pinned("new")
+    chats.open = {"new": ["approval"]}
+    chats.pass_()
+    assert chats.pinned("new")
+    chats.open = {}
+    chats.pass_()
+    assert not chats.pinned("new")
+    assert chats.store.sessions.get_title("new") is None
+
+
+@pytest.mark.parametrize("columns", [
+    {"display_kind": "hidden"}, {"active": 0, "compacted": 0}, {"finish_reason": "interrupted"}])
+def test_text_the_person_cannot_see_is_never_read(chats, columns):
+    chats.reply("✅ Done.")
+    chats.reply("Which vendor do you want?", **columns)
+    assert chats.title() == "✅ Contract review"
+    assert chats.asked == []
+
+
+def test_undoing_the_last_exchange_brings_back_the_status_before_it(chats):
+    chats.reply("✅ Done.")
+    question = chats.reply("Approved?")
+    assert chats.title() == "✋ Contract review"
+    chats.sql("UPDATE messages SET active = 0 WHERE id = ?", question)
+    assert chats.title() == "✅ Contract review"
+    assert not chats.pinned()
+
+
+def test_a_silent_wake_does_not_hide_a_stopped_turn(chats):
+    last = chats.reply("✅ Done.")
+    chats.turn("terminal", "interrupted", mark=last)
+    chats.reply("[silent].")
+    assert chats.title() == "⚠️ Contract review"
+    assert chats.asked == []
+
+
+def test_a_message_held_by_stop_is_not_work(chats):
+    from unittest.mock import patch
+
+    last = chats.reply("✅ Done.")
+    chats.turn("terminal", "interrupted", mark=last)
+    chats.turn("queued")
+    held = chats.reader.execute("SELECT request_id FROM session_admissions WHERE status = 'queued'").fetchone()[0]
+    with patch.object(type(chats.store.admissions), "queue_hold", lambda self, *, session_id: frozenset({held})):
+        assert chats.title() == "⚠️ Contract review"
+    assert chats.title() == "⏳ Contract review"
+
+
+@pytest.mark.parametrize("change", ["archive", "off"])
+def test_nothing_is_written_once_the_chat_is_archived_or_status_is_off(chats, change):
+    chats.add("later", "Lease")
+    chats.reply("Which one do you want?")
+    chats.reply("Which one do you want?", "later")
+
+    def meanwhile():
+        if change == "off":
+            chats.on = False
+        for session_id in ("chat", "later") if change == "archive" else ():
+            chats.store.sessions.set_archived(session_id, True)
+
+    chats.during_jev = meanwhile
+    chats.pass_()
+    assert len(chats.asked) == 1
+    assert {chats.store.sessions.get_title(i) for i in ("chat", "later")} == {"Contract review", "Lease"}
+    assert not chats.pinned() and not chats.pinned("later")
+
+
+def test_a_pin_the_person_sets_meanwhile_is_theirs(chats):
+    chats.answers = {**CALM, "asks": 0.9}
+    chats.during_jev = lambda: chats.store.sessions.set_pinned("chat", True)
+    chats.reply("Which one do you want?")
+    chats.pass_()
+    chats.during_jev = None
+    chats.reply("✅ Done.")
+    chats.pass_()
+    assert chats.pinned()
+
+
+def test_after_compression_the_new_transcript_follows_the_same_queue(chats):
+    chats.reply("✅ Done.")
+    chats.pass_()
+    chats.sql("UPDATE sessions SET end_reason = 'compression', ended_at = ?, title = NULL WHERE id = 'chat'", chats.now)
+    chats.add("tip", None)
+    chats.sql("UPDATE sessions SET parent_session_id = 'chat', started_at = ?, title = '✅ Contract review'"
+              " WHERE id = 'tip'", chats.now + 1)
+    assert chats.store.lineage.lineage("tip") == ("chat", "tip")
+    assert chats.title("tip") == "✅ Contract review"
+    chats.turn("started")
+    assert chats.title("tip") == "⏳ Contract review"
+    chats.open = {"chat": ["approval"]}
+    assert chats.title("tip") == "✋ Contract review"
+    assert chats.pinned("tip")
 
 
 def _watch(chats, kind, state="watching"):
@@ -212,6 +325,15 @@ def test_jev_down_shows_an_answer_to_read_and_asks_again_later(chats):
     assert chats.title() == "✋ Contract review"
 
 
+@pytest.mark.parametrize("reply", [
+    "⏳ Their support team is looking into the delay.", "⏳ The vendor still owes us a quote.",
+    "✅ Sent. They have not answered yet."])
+def test_a_marked_reply_that_may_wait_outside_is_asked_about(chats, reply):
+    chats.answers = {**CALM, "outside": 0.99}
+    chats.reply(reply)
+    assert chats.title().startswith("⏱️")
+
+
 def test_mark_and_status_share_a_title(chats, plugin, monkeypatch):  # noqa: F811
     import gateway.run as gateway_run
 
@@ -252,8 +374,30 @@ def test_a_name_another_chat_holds_and_a_name_at_the_limit(chats):
     chats.reply("✅ Done.")
     chats.reply("✅ Done.", "long")
     title = chats.title()
-    assert title.startswith("✅ Contract review") and title != "✅ Contract review"
+    assert title == "✅ Contract review #2"
+    assert chats.title() == title
     assert chats.title("long") == "x" * 100
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "Contract review"
+
+
+def test_an_emoji_of_the_person_survives_when_there_was_no_room_for_a_status(chats):
+    mine = "⚠️ " + "x" * 97
+    chats.add("long", mine)
+    chats.turn("terminal", "interrupted", session_id="long")
+    assert chats.title("long") == mine
+    chats.reply("✅ Done.", "long")
+    assert chats.title("long") == mine
+    chats.off()
+    assert chats.store.sessions.get_title("long") == mine
+
+
+def test_editing_the_words_keeps_one_status(chats):
+    chats.reply("Approved?")
+    assert chats.title() == "✋ Contract review"
+    chats.store.sessions.set_title("chat", "✋ Contract review with Sam")
+    chats.reply("✅ Done.")
+    assert chats.title() == "✅ Contract review with Sam"
 
 
 def test_only_the_persons_open_chats(chats):
@@ -289,25 +433,32 @@ def test_switching_off_takes_back_only_what_it_added(chats):
     chats.reply("✅ Sent, waiting for the lawyer.", "found")
     assert chats.title() == "🔺⏱️✋ Contract review"
     assert chats.store.sessions.get_title("found") == "⏱️✅ Prenup"
-    chats.worker.restore(chats.reader, chats.store)
+    chats.off()
     assert chats.store.sessions.get_title("chat") == "🔺 Contract review"
     assert not chats.pinned()
     assert chats.store.sessions.get_title("mine") == "⏱️ Lease"
     assert chats.store.sessions.get_title("found") == "⏱️ Prenup"
-    assert chats.records.all() == {}
+    # Switched on again, the ⏱️ they set themselves is still theirs.
+    chats.on = True
+    assert chats.title("mine") == "⏱️✅ Lease"
 
 
 class Thread:
     archived = False
 
     def __init__(self, name):
-        self.id, self.name = 777, name
+        self.id, self.name, self.names, self.refuse = 777, name, [], False
+
+    async def edit(self, *, name, reason):
+        if self.refuse:
+            raise RuntimeError("429")
+        self.name = name
+        self.names.append(name)
 
 
 @pytest.fixture
 def discord_chat(chats, monkeypatch):
     """A Discord thread's chat, the real rename bookkeeping of the adapter, and a loop that runs the renames."""
-    from gateway.platforms.base import utf16_len
     from plugins.platforms.discord.adapter_thread_titles import SemanticThreadRenames
 
     chats.add("thread", "Weekly report", source="discord")
@@ -318,16 +469,7 @@ def discord_chat(chats, monkeypatch):
               ' "updated_at": "2026-12-24T00:00:00", "platform": "discord", "origin": {"platform": "discord",'
               ' "chat_id": "777", "chat_type": "thread", "thread_id": "777"}}' % key)
     thread = Thread("Please write the weekly report for")
-    names, accept = [], SimpleNamespace(value=True)
-
-    async def rename_thread(thread_id, name):
-        assert (thread_id, utf16_len(name) <= 80) == ("777", True)
-        if accept.value:
-            thread.name = name
-            names.append(name)
-        return accept.value
-
-    adapter = SimpleNamespace(_client=SimpleNamespace(get_channel=lambda _id: thread), rename_thread=rename_thread,
+    adapter = SimpleNamespace(_client=SimpleNamespace(get_channel=lambda _id: thread),
                               _semantic_thread_renames=SemanticThreadRenames())
     loop = asyncio.new_event_loop()
     runner_thread = threading.Thread(target=loop.run_forever)
@@ -335,14 +477,14 @@ def discord_chat(chats, monkeypatch):
     runner = SimpleNamespace(_gateway_loop=loop, _restored_source=lambda entry: entry.origin,
                              _delivery_adapter_for=lambda source: adapter)
 
-    def settle():
-        chats.pass_(runner)
+    def settle(step=chats.pass_):
+        step(runner)
         for _, future in list(chats.worker._renames.values()):
             assert isinstance(future, Future)
             future.exception(timeout=5)
-        chats.pass_(runner)
+        step(runner)
 
-    yield SimpleNamespace(settle=settle, names=names, accept=accept, thread=thread, adapter=adapter)
+    yield SimpleNamespace(settle=settle, names=thread.names, thread=thread, adapter=adapter)
     loop.call_soon_threadsafe(loop.stop)
     runner_thread.join()
     loop.close()
@@ -365,15 +507,44 @@ def test_a_discord_thread_follows_the_title_but_not_each_working_turn(chats, dis
 
 
 def test_a_refused_discord_rename_is_tried_again_later(chats, discord_chat):
-    discord_chat.accept.value = False
+    discord_chat.thread.refuse = True
     chats.reply("Approved?", "thread")
     discord_chat.settle()
-    discord_chat.accept.value = True
+    discord_chat.thread.refuse = False
     discord_chat.settle()
     assert discord_chat.names == []
     chats.now += 600
     discord_chat.settle()
     assert discord_chat.names == ["✋ Weekly report"]
+
+
+def test_a_long_title_reaches_discord_whole(chats, discord_chat):
+    title = "Review the quarterly marketing report and the budget for the new landing page experiments in 2026"
+    chats.store.sessions.set_title("thread", title)
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    assert discord_chat.names == [f"✋ {title}"]
+
+
+@pytest.mark.parametrize("renamed, left", [(None, "Weekly report"), ("My own name", "My own name")])
+def test_switching_off_cleans_the_discord_thread_unless_a_person_renamed_it(chats, discord_chat, renamed, left):
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    discord_chat.thread.name = renamed or discord_chat.thread.name
+    discord_chat.settle(chats.off)
+    assert discord_chat.thread.name == left
+    assert chats.records.all() == {}
+
+
+def test_a_telegram_topic_is_not_renamed_while_the_agent_works(chats):
+    chats.add("topic", "Budget", source="telegram")
+    chats.turn("started", session_id="topic")
+    assert chats.title("topic") == "Budget"
+    chats.reply("Approved?", "topic")
+    chats.turn("terminal", "completed", session_id="topic")
+    assert chats.title("topic") == "✋ Budget"
+    chats.turn("started", session_id="topic")
+    assert chats.title("topic") == "✋ Budget"
 
 
 def test_an_archived_discord_thread_stays_closed(chats, discord_chat):
@@ -387,3 +558,38 @@ def test_an_archived_discord_thread_stays_closed(chats, discord_chat):
 def test_off_by_default(plugin):  # noqa: F811
     assert not any(t.name == "session-status" for t in threading.enumerate())
     assert not list((plugin.manager.owner_home / "plugin-data").glob("*mark*/status.sqlite3"))
+
+
+def test_switched_on_it_runs_until_the_plugin_is_unloaded(plugin):  # noqa: F811
+    import yaml
+    from hermes_cli.plugins import discover_plugins
+
+    def workers():
+        return [t for t in threading.enumerate() if t.name == "session-status"]
+
+    config = plugin.manager.owner_home / "config.yaml"
+    entry = {"hermes-thread-mark": {"settings": {"session_status": True}}}
+    config.write_text(yaml.safe_dump({"plugins": {"enabled": ["hermes-thread-mark"], "entries": entry}}))
+    discover_plugins(force=True)
+    (first,) = workers()
+    discover_plugins(force=True)  # a reload replaces it
+    first.join(timeout=10)
+    (second,) = workers()
+    assert second is not first
+    config.write_text(yaml.safe_dump({"plugins": {"enabled": []}}))
+    discover_plugins(force=True)
+    second.join(timeout=10)
+    assert workers() == []
+
+
+def test_the_gateway_still_has_what_the_worker_reads():
+    import inspect
+
+    from gateway.session_authority import LiveSession, SessionAuthority
+    from gateway.session_pending_controls import PendingControls
+    from plugins.platforms.discord.adapter import DiscordAdapter
+
+    assert callable(PendingControls.waiting_kinds)
+    assert all(name in inspect.getsource(LiveSession) for name in ("self.controls", "event_stream"))
+    assert "self.sessions" in inspect.getsource(SessionAuthority)
+    assert "_semantic_thread_renames" in inspect.getsource(DiscordAdapter)

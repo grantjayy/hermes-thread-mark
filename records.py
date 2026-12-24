@@ -7,67 +7,85 @@ import sqlite3
 import threading
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import NamedTuple
+
+from .titles import split_title
+
+
+class Written(NamedTuple):
+    """A title this plugin wrote. ``title`` can carry a number that ``wanted`` does not, when another chat
+    already had that name; ``base`` is the person's own title."""
+
+    title: str = ""
+    wanted: str = ""
+    status: str = ""
+    base: str = ""
 
 
 @dataclass(frozen=True)
 class Record:
-    status: str = ""
-    # The status before this one: the title still shows it if the title write lost a race.
-    previous: str = ""
+    written: Written = Written()
+    # The write in progress: if the process dies right after it, the title is still known as ours.
+    trying: Written = Written()
     auto_wait: bool = False
+    # ⏱️ the person set with /mark, and ⏱️ that was there before session status first saw the chat.
     manual_wait: bool = False
-    # The title already had a ⏱️ when session status first saw it.
     found_wait: bool = False
     # This plugin pinned the chat; ``pin_refused``: the person then unpinned it.
     pinned: bool = False
     pin_refused: bool = False
     # The last visible reply and what Jev said about it.
-    reply_id: int = 0
     reply_at: float = 0.0
     marked: str = ""
     answers: dict[str, float] | None = None
     ask_after: float = 0.0
     ask_failures: int = 0
-    # The thread name last set on Discord.
+    # The title last given to the Discord thread.
     thread_name: str = ""
 
-    @property
-    def ours(self) -> tuple[str, ...]:
-        return tuple(s for s in (self.status, self.previous) if s)
+    def parts(self, title: str) -> tuple[list[str], str, str]:
+        """``(marks, status, base)`` of the chat's current title. A status counts as ours only if this plugin
+        wrote it, also when the person then edited the words behind it."""
+        for ours in (self.trying, self.written):
+            if ours.title and ours.title == title:
+                return split_title(title)[0], ours.status, ours.base
+        return split_title(title, (self.written.status,))
+
+
+def _load(data: str) -> Record:
+    values = json.loads(data)
+    return Record(**{**values, "written": Written(*values["written"]), "trying": Written(*values["trying"])})
 
 
 class Records:
     def __init__(self, folder: Path) -> None:
         folder.mkdir(parents=True, exist_ok=True)
-        self.path = folder / "status.sqlite3"
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._db = sqlite3.connect(folder / "status.sqlite3", check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA busy_timeout = 5000")
         self._db.execute("CREATE TABLE IF NOT EXISTS records (session_id TEXT PRIMARY KEY, data TEXT NOT NULL)")
         # This process is the file's only writer, so reads never touch the disk.
-        self._known = {sid: Record(**json.loads(data)) for sid, data in self._db.execute("SELECT * FROM records")}
+        self._known = {sid: _load(data) for sid, data in self._db.execute("SELECT session_id, data FROM records")}
 
     def get(self, session_id: str) -> Record | None:
-        with self._lock:
-            return self._known.get(session_id)
+        return self._known.get(session_id)
 
-    def put(self, session_id: str, record: Record) -> None:
+    def all(self) -> dict[str, Record]:
+        with self._lock:
+            return dict(self._known)
+
+    def put(self, session_id: str, record: Record) -> Record:
         with self._lock:
             if self._known.get(session_id) != record:
                 self._db.execute("INSERT OR REPLACE INTO records VALUES (?, ?)",
                                  (session_id, json.dumps(asdict(record), ensure_ascii=False)))
                 self._known[session_id] = record
+        return record
 
     def change(self, session_id: str, **values: object) -> Record:
         """Change only the named fields, so /mark and the worker never undo each other's."""
         with self._lock:
-            record = replace(self.get(session_id) or Record(), **values)
-            self.put(session_id, record)
-        return record
-
-    def all(self) -> dict[str, Record]:
-        with self._lock:
-            return dict(self._known)
+            return self.put(session_id, replace(self.get(session_id) or Record(), **values))
 
     def drop(self, session_id: str) -> None:
         with self._lock:
