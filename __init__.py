@@ -75,6 +75,8 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
         if lineage[-1] != session_id:
             records = None  # a middle piece of a conversation that goes on under another id
         record = records.get(root) if records is not None else None
+        if record and record.idle and not record.manual_wait:
+            record = None  # switched off: what the title shows is the person's
         marks, status, base = (record or Record()).parts(current)
         active = set(marks)
         if record and not record.manual_wait:
@@ -97,7 +99,8 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
             logger.info("hermes-thread-mark: session %s retitled %r -> %r", session_id, current, new_title)
         if records is not None:
             changed = {"manual_wait": "wait" in wanted} if {"wait", "clear"} & set(words) else {}
-            if record and record.written.title:
+            # Also when only the ⏱️ stays that session status set: from now on it is not the person's.
+            if record and (record.written.title or record.auto_wait and "wait" not in wanted):
                 changed["written"] = Written(new_title, new_title, status, base)
             if changed:
                 records.change(root, **changed)
@@ -144,7 +147,8 @@ def register(ctx) -> None:
         return frozenset(str(chat) for chat in telegram.get("free_response_chats") or ())
 
     worker = Worker(home=home, root=root, records=records, enabled=enabled, jev_key=lambda: _jev_key(home),
-                    redact=lambda text: ctx.redact_text(text, force=True), telegram_groups=telegram_groups)
+                    redact=lambda text: ctx.redact_text(text, force=True), telegram_groups=telegram_groups,
+                    discord_names=lambda: in_home(lambda: ctx.get_config("session_status_discord", True)) is True)
     ctx.on_unload(worker.stop.set)
     threading.Thread(target=worker.run, name="session-status", daemon=True).start()
 

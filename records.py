@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -40,10 +40,14 @@ class Record:
     answers: dict[str, float] | None = None
     ask_after: float = 0.0
     ask_failures: int = 0
-    # The title the Discord thread was last given, and the exact names there that are this plugin's: written
-    # before an edit is sent, so a rename that lands during a reload or a crash is still known.
-    thread_title: str = ""
-    thread_names: tuple[str, ...] = ()
+    # The session key of the Discord thread that this chat renamed: one chat at a time answers for a thread. What the
+    # thread is called, and by whom, only Discord knows.
+    thread: str = ""
+
+    @property
+    def idle(self) -> bool:
+        """Nothing is known here about the title or the pin: switched off, or not looked at yet."""
+        return replace(self, manual_wait=False, thread="") == Record()
 
     def parts(self, title: str) -> tuple[list[str], str, str]:
         """``(marks, status, base)`` of the chat's current title. A status counts as ours only if this plugin
@@ -56,9 +60,10 @@ class Record:
 
 
 def _load(data: str) -> Record:
-    values = json.loads(data)
-    return Record(**{**values, "written": Written(*values["written"]), "trying": Written(*values["trying"]),
-                     "thread_names": tuple(values["thread_names"])})
+    """A stored record. Fields that another version of the plugin wrote are left out, missing ones get their default."""
+    known = {field.name for field in fields(Record)}
+    values = {"written": (), "trying": (), **{k: v for k, v in json.loads(data).items() if k in known}}
+    return Record(**{**values, "written": Written(*values["written"]), "trying": Written(*values["trying"])})
 
 
 class Records:
@@ -94,6 +99,20 @@ class Records:
             finally:
                 self._db.execute("COMMIT")
         return record
+
+    def take_thread(self, root: str, key: str) -> None:
+        """From now on this chat answers for the thread's name, not the one that had the thread before /new."""
+        with self._lock:
+            for other, record in self.all().items():
+                if record.thread == key and other != root:
+                    self.change(other, thread="")
+            self.change(root, thread=key)
+
+    def forget_chat(self, root: str) -> None:
+        """The title and the pin are the person's again. Kept: their own ⏱️, and that the Discord thread still has
+        a name of ours."""
+        kept = {field.name: field.default for field in fields(Record) if field.name not in ("manual_wait", "thread")}
+        self.change(root, **kept)
 
     def drop(self, root: str) -> None:
         with self._lock:
