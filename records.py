@@ -11,6 +11,8 @@ from typing import NamedTuple
 
 from .titles import split_title
 
+THREAD_NAMES_KEPT = 50
+
 
 class Written(NamedTuple):
     """A title this plugin wrote. ``title`` can carry a number that ``wanted`` does not, when another chat
@@ -40,10 +42,13 @@ class Record:
     answers: dict[str, float] | None = None
     ask_after: float = 0.0
     ask_failures: int = 0
-    # The title the Discord thread was last given, and the exact names there that are this plugin's: written
-    # before an edit is sent, so a rename that lands during a reload or a crash is still known.
+    # The title the Discord thread was last seen to have or given. The names this plugin tried to give it, noted
+    # before each edit; Discord's own rename line says which of them landed. ``thread_wait``: until then an edit can
+    # still be under way, also one of a worker that a reload replaced. ``thread_left``: a person's name, left alone.
     thread_title: str = ""
     thread_names: tuple[str, ...] = ()
+    thread_wait: float = 0.0
+    thread_left: str = ""
 
     def parts(self, title: str) -> tuple[list[str], str, str]:
         """``(marks, status, base)`` of the chat's current title. A status counts as ours only if this plugin
@@ -94,6 +99,22 @@ class Records:
             finally:
                 self._db.execute("COMMIT")
         return record
+
+    def claim_thread(self, root: str, name: str, now: float, until: float) -> bool:
+        """Note a Discord name before it is sent. False while another edit of that thread can be under way."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                record = self.get(root)
+                if record is None or now < record.thread_wait:
+                    return False
+                names = (*(n for n in record.thread_names if n != name), name)[-THREAD_NAMES_KEPT:]
+                record = replace(record, thread_names=names, thread_title="", thread_wait=until)
+                self._db.execute("INSERT OR REPLACE INTO records VALUES (?, ?)",
+                                 (root, json.dumps(asdict(record), ensure_ascii=False)))
+                return True
+            finally:
+                self._db.execute("COMMIT")
 
     def drop(self, root: str) -> None:
         with self._lock:

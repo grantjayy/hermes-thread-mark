@@ -39,6 +39,12 @@ RETRY_MAX_SECONDS = 3600.0
 THREAD_RETRY_SECONDS = 600.0
 TITLE_LIMIT = 100
 THREAD_NAME_LIMIT = 100
+# discord.py can hold an edit for minutes at the rename limit; it is given up after this, and what was sent has
+# landed by the end of the margin.
+THREAD_EDIT_SECONDS = 60.0
+THREAD_EDIT_MARGIN = 30.0
+# How far back Discord's rename line is looked for.
+THREAD_LOOKBACK = 1000
 _CHATS = ("local", "gui", "cli", "tui", "discord", "telegram")
 _NOT_A_PERSONS = ("cron", "kanban", "subagent", "oneshot", "tool", "webhook", "bot_room", "a2a")
 _OUTSIDE_WATCHES = frozenset({"slack", "gmail_thread", "gmail_query", "sms"})
@@ -375,14 +381,14 @@ class Worker:
             _flip_pin(store, chat.id, False)
             self.records.change(chat.root, pinned=False)
 
-    def _sync_thread(self, runner: Any, chat: Chat, title: str, *, leave: bool = False) -> None:
-        """Give the Discord thread this title. One rename per thread is in flight, the newest title next. With
-        *leave* (switched off) only a name of ours is replaced."""
+    def _sync_thread(self, runner: Any, chat: Chat, title: str, *, leave: bool = False) -> bool:
+        """Give the Discord thread this title, one rename at a time, the newest title next. With *leave* (switched
+        off) only a name of ours is replaced. True when nothing is left to do."""
         root = chat.root
         if (flying := self._renames.get(root)) is not None:
             name, future = flying
             if not future.done():
-                return
+                return False
             del self._renames[root]
             if not future.cancelled() and future.exception() is None and future.result():
                 self._refused.pop(root, None)
@@ -391,75 +397,71 @@ class Worker:
                 delay = min(THREAD_RETRY_SECONDS * 2 ** (failures - 1), RETRY_MAX_SECONDS)
                 self._refused[root] = (name, failures, self.clock() + delay)
         record = self.records.get(root)
-        if record is None or not record.thread_names if leave else record.thread_title == title:
-            return
+        if record is None or leave and not record.thread_names:
+            return True
         refused, _, after = self._refused.get(root, ("", 0, 0.0))
-        if refused == title and self.clock() < after:
-            return
-        entry_json = self._route(chat.id, chat.session_key)
+        if self.clock() < record.thread_wait or refused == title and self.clock() < after:
+            return False
+        entry = self._route(chat.id, chat.session_key)
         loop = getattr(runner, "_gateway_loop", None)
-        if entry_json is None or loop is None:
-            return
+        if entry is None or loop is None:
+            return entry is None
+        if not leave and record.thread_title == title:
+            # Discord tells the client about every rename, so this costs no request. It finds an edit that landed late.
+            shown = _shown_name(runner, entry)
+            if shown in (None, title, _shortened(title), record.thread_left):
+                return True
         self._renames[root] = (title, asyncio.run_coroutine_threadsafe(
-            self._rename_thread(runner, entry_json, root, title, leave), loop))
+            self._rename_thread(runner, entry, root, title, leave), loop))
+        return False
 
-    async def _rename_thread(self, runner: Any, entry_json: dict[str, Any], root: str, title: str, leave: bool) -> bool:
+    async def _rename_thread(self, runner: Any, entry: dict[str, Any], root: str, title: str, leave: bool) -> bool:
         """Rename through the bot that serves the thread; False when it cannot be done now. Not through
         ``adapter.rename_thread``, which cuts a name at 80 characters where Discord takes 100."""
-        from aiohttp import ClientConnectorError
-        from gateway.session import SessionEntry
-
-        source = runner._restored_source(SessionEntry.from_dict(entry_json))
-        adapter = runner._delivery_adapter_for(source)
+        adapter, thread_id = _thread_of(runner, entry)
         client = getattr(adapter, "_client", None)
         if client is None or self.stop.is_set():
             return False
         # Asked from Discord: the client's own copy lags behind an edit.
-        thread = await client.fetch_channel(int(source.thread_id))
-        # Ours is only what the thread shows now: a name that was replaced since is not ours if it comes back.
-        noted = (await asyncio.to_thread(self.records.get, root) or Record()).thread_names
-        names = (thread.name,) if thread.name in noted else ()
-
-        async def keep(**values: Any) -> None:
-            await asyncio.to_thread(self.records.change, root, **values)
-
-        async def edit(name: str) -> None:
-            # Without a title the thread counts as out of step until a later look confirms what it shows.
-            await keep(thread_names=(*names, name), thread_title="")
-            # The thread's name is part of the agent's cached prompt: the agent keeps seeing the one it knows.
-            renames, thread_id = adapter._semantic_thread_renames, str(source.thread_id)
-            try:
-                with renames.attempt(thread_id, renames.display_name(thread_id, thread.name), name):
-                    await thread.edit(name=name, reason="Hermes chat title")
-            except Exception as exc:
-                # Only a refusal, or no connection at all, proves that nothing changed. After a lost answer the
-                # next look at the thread tells.
-                if isinstance(exc, ClientConnectorError) or 400 <= (getattr(exc, "status", None) or 0) < 500:
-                    await keep(thread_names=names)
-                raise
-
-        if names != noted:
-            await keep(thread_names=names)
-        if leave and (thread.archived or not names):
-            await keep(thread_names=())  # closed, or a person renamed it: leave it
+        thread = await client.fetch_channel(int(thread_id))
+        record = await asyncio.to_thread(self.records.get, root)
+        if record is None:
             return True
+
+        async def keep(**values: Any) -> bool:
+            await asyncio.to_thread(self.records.change, root, **values)
+            return True
+
+        async def edit(name: str) -> bool:
+            now = self.clock()
+            if self.stop.is_set() or not await asyncio.to_thread(
+                    self.records.claim_thread, root, name, now, now + THREAD_EDIT_SECONDS + THREAD_EDIT_MARGIN):
+                return False
+            # The thread's name is part of the agent's cached prompt: the agent keeps seeing the one it knows.
+            renames = adapter._semantic_thread_renames
+            with renames.attempt(thread_id, renames.display_name(thread_id, thread.name), name):
+                await asyncio.wait_for(thread.edit(name=name, reason="Hermes chat title"), THREAD_EDIT_SECONDS)
+            return True
+
         if thread.archived:  # renaming would bring a closed thread back
+            return leave and await keep(thread_names=())
+        short, synced = _shortened(title), record.thread_title == title
+        if thread.name == title or thread.name == short and (leave or synced):
+            return await keep(thread_title=title, thread_left="", **({"thread_names": ()} if leave else {}))
+        if (leave or synced) and not (thread.name in record.thread_names and await _named_by_us(client, thread)):
+            return await keep(**({"thread_names": ()} if leave else {"thread_left": thread.name}))
+        try:
+            done = await edit(title)
+        except Exception as exc:
+            # Discord does not say how it counts emoji towards 100, so the short form waits for a refusal.
+            if getattr(exc, "status", None) != 400 or short == title:
+                raise
+            await keep(thread_wait=0.0)
+            done = thread.name == short or await edit(short)
+        if not done:
             return False
-        was, short, name = thread.name, _shortened(title), title
-        if was != title:
-            try:
-                await edit(title)
-            except Exception as exc:
-                # Discord does not say how it counts emoji towards 100, so the short form waits for a refusal.
-                if getattr(exc, "status", None) != 400 or short == title:
-                    raise
-                name = short
-                if was != short:
-                    await edit(short)
-            if was != name:
-                names = (name,)
-        await keep(thread_title=title, thread_names=() if leave else names)
-        return True
+        return await keep(thread_title=title, thread_wait=0.0, thread_left="",
+                          **({"thread_names": ()} if leave else {}))
 
     def _route(self, chat_id: str, session_key: str) -> dict[str, Any] | None:
         """The gateway's routing entry when it still sends that thread to this chat."""
@@ -496,13 +498,37 @@ class Worker:
             if record.pinned:
                 _flip_pin(served.store, chat_id, False)
                 self.records.change(root, pinned=False)
-            if title and (root in self._renames or record.thread_names not in ((), (title,))):
-                self._sync_thread(served.runner, chat, title, leave=True)
-                if root in self._renames or root in self._refused:
-                    continue  # forgotten once Discord has the plain name
+            if title and not self._sync_thread(served.runner, chat, title, leave=True):
+                continue  # forgotten once Discord has the plain name
             self.records.drop(root)
             if record.manual_wait:
                 self.records.change(root, manual_wait=True)
+
+
+def _thread_of(runner: Any, entry: dict[str, Any]) -> tuple[Any, str]:
+    from gateway.session import SessionEntry
+
+    source = runner._restored_source(SessionEntry.from_dict(entry))
+    return runner._delivery_adapter_for(source), str(source.thread_id)
+
+
+def _shown_name(runner: Any, entry: dict[str, Any]) -> str | None:
+    """The thread's name as the client last heard it, or ``None`` when it does not hold the thread or it is closed."""
+    adapter, thread_id = _thread_of(runner, entry)
+    client = getattr(adapter, "_client", None)
+    thread = client.get_channel(int(thread_id)) if client is not None else None
+    return None if thread is None or thread.archived else thread.name
+
+
+async def _named_by_us(client: Any, thread: Any) -> bool:
+    """Whether our bot gave the thread its current name. Discord writes a line in the thread for each rename, with
+    who did it and the new name. Without a clear answer the name counts as a person's."""
+    from discord import MessageType
+
+    async for message in thread.history(limit=THREAD_LOOKBACK):
+        if message.type is MessageType.channel_name_change:
+            return message.author.id == client.user.id and message.content == thread.name
+    return False
 
 
 def conversation(store: Any, chat_id: str) -> tuple[str, ...]:
