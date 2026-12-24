@@ -99,7 +99,8 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
             logger.info("hermes-thread-mark: session %s retitled %r -> %r", session_id, current, new_title)
         if records is not None:
             changed = {"manual_wait": "wait" in wanted} if {"wait", "clear"} & set(words) else {}
-            if record and record.written.title:
+            # Also when only the ⏱️ stays that session status set: from now on it is not the person's.
+            if record and (record.written.title or record.auto_wait and "wait" not in wanted):
                 changed["written"] = Written(new_title, new_title, status, base)
             if changed:
                 records.change(root, **changed)

@@ -333,7 +333,7 @@ class Worker:
             or status == TO_READ and age < READ_PIN_SECONDS and chat.read_at <= record.reply_at))
         if chat.source == "discord" and chat.title and not busy:
             on = self.discord_names()
-            self._sync_thread(served.runner, chat, chat.title if on else _plain(self.records.get(root), chat.title),
+            self._sync_thread(served, chat, chat.title if on else _plain(self.records.get(root), chat.title),
                               leave=not on)
 
     # Writing
@@ -384,9 +384,10 @@ class Worker:
             _flip_pin(store, chat.id, False)
             self.records.change(chat.root, pinned=False)
 
-    def _sync_thread(self, runner: Any, chat: Chat, title: str, *, leave: bool = False) -> bool:
+    def _sync_thread(self, served: Served, chat: Chat, title: str, *, leave: bool = False) -> bool:
         """Give the Discord thread this title, one rename at a time, the newest title next. With *leave* (switched
-        off) only a name of ours is replaced. True when nothing is left to do."""
+        off) only a name of ours is replaced. True when nothing is left to do; what cannot be done or checked now
+        stays open and is tried again."""
         root, target = chat.root, (title, leave)
         if (flying := self._renames.get(root)) is not None:
             tried, future = flying
@@ -408,13 +409,20 @@ class Worker:
         tried, _, after = self._later.get(root, (None, 0, 0.0))
         if tried == target and self.clock() < after:
             return False
-        entry = self._route(chat.id, chat.session_key)
-        loop = getattr(runner, "_gateway_loop", None)
-        if entry is None or loop is None:
-            return entry is None
+        if not leave and not title:
+            return True
+        entry = self._route(chat.session_key)
+        if entry and entry["session_id"] != chat.id:  # /new gave the thread to another chat
+            heir = self.records.get(conversation(served.store, entry["session_id"])[0])
+            if not leave or heir and heir.thread:
+                return True
+        loop = getattr(served.runner, "_gateway_loop", None)
+        if not title or entry is None or loop is None:
+            self._later[root] = (target, 0, self.clock() + THREAD_RETRY_SECONDS)
+            return False
         self._named.pop(root, None)
         self._renames[root] = (target, asyncio.run_coroutine_threadsafe(
-            self._rename_thread(runner, entry, root, title, leave), loop))
+            self._rename_thread(served.runner, entry, root, title, leave), loop))
         return False
 
     async def _rename_thread(self, runner: Any, entry: dict[str, Any], root: str, title: str, leave: bool) -> float:
@@ -453,14 +461,14 @@ class Worker:
         # Asked from Discord: the client's own copy lags behind an edit.
         thread = await client.fetch_channel(int(thread_id))
         if thread.archived:  # renaming would bring a closed thread back
-            return await done() if leave else RETRY_MAX_SECONDS
+            return RETRY_MAX_SECONDS
         if thread.name == title:
             return await done()
         now = self.clock()
         found = await _rename_lines(client, thread, now - THREAD_WINDOW_SECONDS)
         if found is None:
             return RETRY_MAX_SECONDS
-        line, ours = found
+        line, ours, last = found
         if line is None:  # never renamed: the name it was made with, which the title replaces
             if leave:
                 return await done()
@@ -470,8 +478,8 @@ class Worker:
             return await done()  # a person named it, and it stays that way
         if len(ours) >= THREAD_RENAMES:
             return ours[THREAD_RENAMES - 1] + THREAD_WINDOW_SECONDS - now
-        # Reading back can take seconds in a long thread, so look at the name once more.
-        if (await client.fetch_channel(int(thread_id))).name != thread.name:
+        # Reading back can take seconds in a long thread, and a person can even give it the same name meanwhile.
+        if (await client.fetch_channel(int(thread_id))).name != thread.name or await _renamed_after(thread, last):
             return THREAD_RETRY_SECONDS
         if self.stop.is_set():
             return 5.0
@@ -486,13 +494,13 @@ class Worker:
                 await edit(short)
         return await done()
 
-    def _route(self, chat_id: str, session_key: str) -> dict[str, Any] | None:
-        """The gateway's routing entry when it still sends that thread to this chat."""
+    def _route(self, session_key: str) -> dict[str, Any] | None:
+        """The gateway's routing entry for that thread, with the chat it now belongs to."""
         with closing(self._read_only(self.root / "state.db")) as db:
             row = db.execute("SELECT entry_json FROM gateway_routing WHERE session_key = ? ORDER BY updated_at DESC",
                              (session_key,)).fetchone()
         entry = json.loads(row["entry_json"]) if row else None
-        return entry if entry and entry.get("session_id") == chat_id else None
+        return entry if entry and entry.get("session_id") else None
 
     def restore(self, db: sqlite3.Connection, served: Served) -> None:
         """Switched off: take back exactly the emoji, pins and thread names this plugin added. A ⏱️ the person
@@ -518,7 +526,7 @@ class Worker:
             if record.pinned:
                 _flip_pin(served.store, chat_id, False)
             self.records.forget_chat(root)  # Discord can take long, and /mark must not see the old state meanwhile
-            if title and not self._sync_thread(served.runner, chat, title, leave=True):
+            if not self._sync_thread(served, chat, title, leave=True):
                 continue
             if self.records.change(root, thread=False) == Record():
                 self.records.drop(root)
@@ -530,28 +538,41 @@ def _plain(record: Record, title: str) -> str:
     return compose_title([m for m in marks if m != "wait" or record.manual_wait or record.found_wait], "", base)
 
 
-async def _rename_lines(client: Any, thread: Any, since: float) -> tuple[Any, list[float]] | None:
+async def _rename_lines(client: Any, thread: Any, since: float) -> tuple[Any, list[float], Any] | None:
     """Discord writes a line in the thread for each rename, with who did it and the new name. Returns the newest
-    line, however old it is, and the times of our bot's lines after *since*, newest first. ``None`` when not
-    everything needed for that could be read."""
+    line, however old it is, the times of our bot's lines after *since*, newest first, and the thread's last message.
+    ``None`` when not everything needed for that could be read."""
     from discord import MessageType
 
-    newest, ours, last = None, [], None
-    async for last in thread.history(limit=None):
-        at = last.created_at.timestamp()
-        if last.type is MessageType.channel_name_change:
-            newest = newest or last
-            if at > since and last.author.id == client.user.id:
+    newest, ours, last, oldest = None, [], None, None
+    async for oldest in thread.history(limit=None):
+        last = last or oldest
+        at = oldest.created_at.timestamp()
+        if oldest.type is MessageType.channel_name_change:
+            newest = newest or oldest
+            if at > since and oldest.author.id == client.user.id:
                 ours.append(at)
         if newest is not None and at <= since:
-            return newest, ours
+            return newest, ours, last
     # A bot that loses the right to read the history gets an empty page, exactly as at the beginning of the thread.
     # Only the thread's first message proves that this was the beginning.
-    if last is not None:
+    if oldest is not None:
         async for first in thread.history(limit=1, oldest_first=True):
-            if first.id == last.id:
-                return newest, ours
+            if first.id == oldest.id:
+                return newest, ours, last
     return None
+
+
+async def _renamed_after(thread: Any, last: Any) -> bool:
+    """Whether the thread was renamed after its message *last*. Also true when that cannot be read."""
+    from discord import MessageType
+
+    async for message in thread.history(limit=None):
+        if message.id <= last.id:
+            return False
+        if message.type is MessageType.channel_name_change:
+            return True
+    return True
 
 
 def conversation(store: Any, chat_id: str) -> tuple[str, ...]:
