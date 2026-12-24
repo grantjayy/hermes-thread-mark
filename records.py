@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -54,7 +54,9 @@ class Record:
 
 
 def _load(data: str) -> Record:
-    values = json.loads(data)
+    """A stored record. Fields that another version of the plugin wrote are left out, missing ones get their default."""
+    known = {field.name for field in fields(Record)}
+    values = {"written": (), "trying": (), **{k: v for k, v in json.loads(data).items() if k in known}}
     return Record(**{**values, "written": Written(*values["written"]), "trying": Written(*values["trying"])})
 
 

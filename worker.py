@@ -40,8 +40,6 @@ THREAD_RETRY_SECONDS = 600.0
 # later, over whatever a person named the thread meanwhile, so the worker waits itself and then looks again.
 THREAD_RENAMES = 2
 THREAD_WINDOW_SECONDS = 660.0
-# How far back the line that Discord writes for a rename is looked for.
-THREAD_LOOKBACK = 1000
 TITLE_LIMIT = 100
 THREAD_NAME_LIMIT = 100
 _CHATS = ("local", "gui", "cli", "tui", "discord", "telegram")
@@ -395,8 +393,8 @@ class Worker:
             del self._renames[root]
             failures = self._later.pop(root, (None, 0, 0.0))[1]
             error = future.exception()
-            if error is None and not (wait := future.result()) or getattr(error, "status", None) in (403, 404):
-                self._named[root] = tried  # also a thread that is gone or closed to us
+            if error is None and not (wait := future.result()) or getattr(error, "status", None) == 404:
+                self._named[root] = tried  # also a thread that is gone
             else:
                 if error is not None:
                     wait = min(THREAD_RETRY_SECONDS * 2 ** failures, RETRY_MAX_SECONDS)
@@ -457,10 +455,11 @@ class Worker:
         if thread.name == title:
             return await done()
         now = self.clock()
-        line, ours, whole = await _rename_lines(client, thread, now - THREAD_WINDOW_SECONDS)
-        if line is None:
-            # Never renamed: the name it was made with, which the title replaces.
-            if leave or not whole:
+        line, ours, read = await _rename_lines(client, thread, now - THREAD_WINDOW_SECONDS)
+        if not read:  # without the right to read the history Discord answers with no messages, not with an error
+            return RETRY_MAX_SECONDS
+        if line is None:  # never renamed: the name it was made with, which the title replaces
+            if leave:
                 return await done()
         elif line.content != thread.name:  # renamed while we looked
             return THREAD_RETRY_SECONDS
@@ -527,13 +526,14 @@ def _plain(record: Record, title: str) -> str:
     return compose_title([m for m in marks if m != "wait" or record.manual_wait or record.found_wait], "", base)
 
 
-async def _rename_lines(client: Any, thread: Any, since: float) -> tuple[Any, list[float], bool]:
+async def _rename_lines(client: Any, thread: Any, since: float) -> tuple[Any, list[float], int]:
     """Discord writes a line in the thread for each rename, with who did it and the new name. Returns the newest
-    line, the times of our bot's lines after *since*, newest first, and whether the whole thread was read."""
+    line, however old it is, the times of our bot's lines after *since*, newest first, and how many messages were
+    read."""
     from discord import MessageType
 
     newest, ours, read = None, [], 0
-    async for message in thread.history(limit=THREAD_LOOKBACK):
+    async for message in thread.history(limit=None):
         read += 1
         at = message.created_at.timestamp()
         if message.type is MessageType.channel_name_change:
@@ -542,7 +542,7 @@ async def _rename_lines(client: Any, thread: Any, since: float) -> tuple[Any, li
                 ours.append(at)
         if newest is not None and at <= since:
             break
-    return newest, ours, read < THREAD_LOOKBACK
+    return newest, ours, read
 
 
 def conversation(store: Any, chat_id: str) -> tuple[str, ...]:

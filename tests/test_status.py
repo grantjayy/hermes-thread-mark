@@ -9,6 +9,7 @@ import threading
 import time
 from concurrent.futures import Future
 from datetime import UTC, datetime
+from itertools import chain, islice
 from types import SimpleNamespace
 
 import pytest
@@ -601,6 +602,7 @@ class Thread:
     def __init__(self, name, clock):
         self.id, self._name, self.names, self.lines, self.limit = 777, name, [], [], 100
         self.trouble, self.gate, self.clock, self.wrong = None, None, clock, []
+        self.chatter, self.readable = 1, True  # messages since the last rename; the right to read them
 
     def line(self, type_, content, by):
         return SimpleNamespace(type=type_, content=content, author=SimpleNamespace(id=by),
@@ -646,9 +648,12 @@ class Thread:
             raise _no_connection()
 
     async def history(self, limit):
-        yield self.line(MessageType.default, "hello", 42)
-        for line in reversed(self.lines[-limit:]):
-            yield line
+        if not self.readable:
+            return
+        everything = chain((self.line(MessageType.default, "hello", 42) for _ in range(self.chatter)),
+                           reversed(self.lines))
+        for message in islice(everything, limit):
+            yield message
 
 
 def _no_connection():
@@ -670,6 +675,10 @@ def discord_chat(chats, monkeypatch):
     thread = Thread("Please write the weekly report for", lambda: chats.now)
 
     async def fetch(_id):
+        if thread.trouble == "forbidden":
+            error = RuntimeError("Missing Access")
+            error.status = 403
+            raise error
         return SimpleNamespace(name=thread.name, archived=thread.archived, edit=thread.edit, history=thread.history)
 
     client = SimpleNamespace(fetch_channel=fetch, get_channel=lambda _id: thread, user=SimpleNamespace(id=1))
@@ -925,6 +934,64 @@ def test_a_replaced_worker_that_cleans_up_late_does_not_undo_the_new_one(chats, 
     assert chats.records.all() == {}
 
 
+@pytest.mark.parametrize("person", [True, False])
+def test_a_thread_whose_history_we_cannot_read_is_left_until_we_can(chats, discord_chat, person):
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    name = "Contract deadline Friday" if person else "✋ Weekly report"
+    discord_chat.thread.name, discord_chat.thread.readable = name, False
+    discord_chat.replace_worker()
+    discord_chat.settle()
+    discord_chat.settle(chats.off)
+    assert discord_chat.thread.name == name
+    assert chats.records.all()  # not forgotten
+    discord_chat.thread.readable = True
+    discord_chat.settle(chats.off, later=3601)
+    assert discord_chat.thread.name == ("Contract deadline Friday" if person else "Weekly report")
+    assert chats.records.all() == {}
+
+
+@pytest.mark.parametrize("off", [True, False])
+def test_access_that_comes_back_finishes_the_rename(chats, discord_chat, off):
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    discord_chat.thread.trouble = "forbidden"
+    step = chats.off if off else chats.pass_
+    chats.reply("✅ Done.", "thread")
+    discord_chat.settle(step)
+    discord_chat.thread.trouble = None
+    discord_chat.settle(step, later=601)
+    assert discord_chat.thread.name == ("Weekly report" if off else "✅ Weekly report")
+
+
+@pytest.mark.parametrize("off", [True, False])
+def test_our_rename_is_found_behind_thousands_of_messages(chats, discord_chat, off):
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    discord_chat.thread.chatter = 2500
+    chats.reply("✅ Done.", "thread")
+    discord_chat.settle(chats.off if off else chats.pass_)
+    assert discord_chat.thread.name == ("Weekly report" if off else "✅ Weekly report")
+
+
+def test_records_of_another_version_still_load(chats, plugin, monkeypatch):  # noqa: F811
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    chats.add("mine", "Lease")
+    asyncio.run(plugin.module.mark_session_title("wait", "mine", chats.records))
+    chats.records._db.execute("UPDATE records SET data = json_remove(json_set(data, '$.thread_title', '',"
+                              " '$.thread_names', json('[]')), '$.thread', '$.trying')")
+    chats.reply("Approved?")
+    assert chats.title() == "✋ Contract review"
+    assert chats.pinned()
+    asyncio.run(plugin.module.mark_session_title("top", "mine", chats.records))
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "Contract review"
+    assert chats.store.sessions.get_title("mine") == "🔺⏱️ Lease"
+    assert chats.records.get("mine").manual_wait
+
+
 def test_a_third_rename_in_ten_minutes_waits_and_sends_the_newest_title(chats, discord_chat):
     for reply in ("Approved?", "✅ Done.", "Approved?", "⏳ Running."):
         chats.reply(reply, "thread")
@@ -979,7 +1046,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, discor
 
     for _ in range(40):
         event = pick.choice(["reply", "reply", "title", "name", "old name", "refuse", "lose", "offline", "timeout",
-                             "lose, then offline", "fine", "reload", "later", "off", "pass", "pass"])
+                             "lose, then offline", "forbidden", "unreadable", "readable", "chatter", "fine", "reload", "later", "off", "pass", "pass"])
         used.add(thread.name)
         if event == "reply":
             chats.reply(pick.choice(["✅ Done.", "Approved?", "⏳ Running."]), "thread")
@@ -993,8 +1060,12 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, discor
             thread.name = f"Mine {count}"
         elif event == "old name":
             thread.name = pick.choice(sorted(used - {thread.name}) or ["Mine"])
-        elif event in ("refuse", "lose", "offline", "timeout", "lose, then offline", "fine"):
+        elif event in ("refuse", "lose", "offline", "timeout", "lose, then offline", "forbidden", "fine"):
             thread.trouble = event
+        elif event in ("unreadable", "readable"):
+            thread.readable = event == "readable"
+        elif event == "chatter":
+            thread.chatter = pick.choice([1, 150, 1500])
         elif event == "reload":
             if chats.on:
                 chats.pass_(discord_chat.runner)
@@ -1006,7 +1077,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, discor
             chats.on = pick.random() < 0.7
         elif chats.on:
             chats.pass_(discord_chat.runner)
-    thread.trouble = None
+    thread.trouble, thread.readable = None, True
     theirs = None if thread.ours else thread.name
     for _ in range(4):
         chats.now += 3601
