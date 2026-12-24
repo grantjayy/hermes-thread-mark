@@ -10,6 +10,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
+from aiohttp import ClientConnectorError
 
 from test_mark import _session_store, plugin  # noqa: F401 -- fixture
 
@@ -593,9 +594,11 @@ class Thread:
 
     def __init__(self, name):
         self.id, self.name, self.names, self.refuse, self.limit = 777, name, [], False, 100
-        self.lose_answer, self.ours = False, False
+        self.lose_answer, self.offline, self.ours = False, False, False
 
     async def edit(self, *, name, reason):
+        if self.offline:
+            raise ClientConnectorError(SimpleNamespace(host="discord", port=443, ssl=True), OSError("offline"))
         if self.refuse or len(name) > self.limit:
             error = RuntimeError("refused")
             error.status = 429 if self.refuse else 400
@@ -750,6 +753,45 @@ def test_a_name_of_ours_that_was_replaced_is_not_ours_when_it_comes_back(chats, 
     assert discord_chat.thread.name == "✅ Weekly report"
 
 
+def test_a_name_we_never_managed_to_send_is_the_persons(chats, discord_chat):
+    chats.reply("✅ Done.", "thread")
+    discord_chat.settle()
+    discord_chat.thread.offline = True
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    discord_chat.thread.offline = False
+    discord_chat.thread.name = "✋ Weekly report"
+    chats.now += 601
+    discord_chat.settle()
+    discord_chat.settle(chats.off)
+    assert discord_chat.thread.name == "✋ Weekly report"
+
+
+def test_a_name_replaced_while_the_thread_was_archived_is_not_ours_when_it_comes_back(chats, discord_chat):
+    chats.reply("✅ Done.", "thread")
+    discord_chat.settle()
+    discord_chat.thread.name, discord_chat.thread.archived = "Quarterly report", True
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    discord_chat.thread.name, discord_chat.thread.archived = "✅ Weekly report", False
+    discord_chat.settle(chats.off)
+    assert discord_chat.thread.name == "✅ Weekly report"
+
+
+def test_a_lost_answer_does_not_leave_an_old_status_on_the_thread(chats, discord_chat):
+    chats.reply("✅ Done.", "thread")
+    discord_chat.settle()
+    discord_chat.thread.lose_answer = True
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    assert discord_chat.thread.name == "✋ Weekly report"
+    discord_chat.thread.lose_answer = False
+    chats.reply("✅ Done.", "thread")
+    discord_chat.replace_worker()
+    discord_chat.settle()
+    assert discord_chat.thread.name == "✅ Weekly report"
+
+
 @pytest.mark.parametrize("retried", [True, False])
 def test_a_rename_whose_answer_got_lost_is_still_cleaned(chats, discord_chat, retried):
     discord_chat.thread.lose_answer = True
@@ -778,7 +820,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, discor
         """The worker looks at the thread when the title changes. Give it that look, so that a name that left and
         came back in between is not asked of it."""
         nonlocal count, words
-        thread.refuse = thread.lose_answer = False
+        thread.refuse = thread.lose_answer = thread.offline = False
         chats.now += 3601
         count += 1
         words = f"Report {count}"
@@ -787,7 +829,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, discor
         discord_chat.settle()
 
     for _ in range(40):
-        event = pick.choice(["reply", "reply", "title", "name", "old name", "refuse", "lose", "fine", "reload",
+        event = pick.choice(["reply", "reply", "title", "name", "old name", "refuse", "lose", "offline", "fine", "reload",
                              "later", "off", "pass", "pass"])
         used.add(thread.name)
         if event == "reply":
@@ -804,8 +846,8 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, discor
             if chats.on:
                 look()
             thread.name, thread.ours = pick.choice(sorted(used - {thread.name}) or ["Mine"]), False
-        elif event in ("refuse", "lose", "fine"):
-            thread.refuse, thread.lose_answer = event == "refuse", event == "lose"
+        elif event in ("refuse", "lose", "offline", "fine"):
+            thread.refuse, thread.lose_answer, thread.offline = (event == e for e in ("refuse", "lose", "offline"))
         elif event == "reload":
             if chats.on:
                 chats.pass_(discord_chat.runner)
@@ -817,7 +859,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, discor
             chats.on = pick.random() < 0.7
         elif chats.on:
             chats.pass_(discord_chat.runner)
-    thread.refuse = thread.lose_answer = False
+    thread.refuse = thread.lose_answer = thread.offline = False
     theirs = None if thread.ours else thread.name
     for _ in range(4):
         chats.now += 3601

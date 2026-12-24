@@ -406,6 +406,7 @@ class Worker:
     async def _rename_thread(self, runner: Any, entry_json: dict[str, Any], root: str, title: str, leave: bool) -> bool:
         """Rename through the bot that serves the thread; False when it cannot be done now. Not through
         ``adapter.rename_thread``, which cuts a name at 80 characters where Discord takes 100."""
+        from aiohttp import ClientConnectorError
         from gateway.session import SessionEntry
 
         source = runner._restored_source(SessionEntry.from_dict(entry_json))
@@ -416,25 +417,29 @@ class Worker:
         # Asked from Discord: the client's own copy lags behind an edit.
         thread = await client.fetch_channel(int(source.thread_id))
         # Ours is only what the thread shows now: a name that was replaced since is not ours if it comes back.
-        names = tuple(name for name in (await asyncio.to_thread(self.records.get, root) or Record()).thread_names
-                      if name == thread.name)[:1]
+        noted = (await asyncio.to_thread(self.records.get, root) or Record()).thread_names
+        names = (thread.name,) if thread.name in noted else ()
 
         async def keep(**values: Any) -> None:
             await asyncio.to_thread(self.records.change, root, **values)
 
         async def edit(name: str) -> None:
-            await keep(thread_names=(*names, name))
+            # Without a title the thread counts as out of step until a later look confirms what it shows.
+            await keep(thread_names=(*names, name), thread_title="")
             # The thread's name is part of the agent's cached prompt: the agent keeps seeing the one it knows.
             renames, thread_id = adapter._semantic_thread_renames, str(source.thread_id)
             try:
                 with renames.attempt(thread_id, renames.display_name(thread_id, thread.name), name):
                     await thread.edit(name=name, reason="Hermes chat title")
             except Exception as exc:
-                # Only a refusal proves that nothing changed. After a lost answer the next look at the thread tells.
-                if 400 <= (getattr(exc, "status", None) or 0) < 500:
+                # Only a refusal, or no connection at all, proves that nothing changed. After a lost answer the
+                # next look at the thread tells.
+                if isinstance(exc, ClientConnectorError) or 400 <= (getattr(exc, "status", None) or 0) < 500:
                     await keep(thread_names=names)
                 raise
 
+        if names != noted:
+            await keep(thread_names=names)
         if leave and (thread.archived or not names):
             await keep(thread_names=())  # closed, or a person renamed it: leave it
             return True
