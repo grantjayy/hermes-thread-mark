@@ -144,7 +144,8 @@ def register(ctx) -> None:
         return frozenset(str(chat) for chat in telegram.get("free_response_chats") or ())
 
     worker = Worker(home=home, root=root, records=records, enabled=enabled, jev_key=lambda: _jev_key(home),
-                    redact=lambda text: ctx.redact_text(text, force=True), telegram_groups=telegram_groups)
+                    redact=lambda text: ctx.redact_text(text, force=True), telegram_groups=telegram_groups,
+                    discord_names=lambda: in_home(lambda: ctx.get_config("session_status_discord", True)) is True)
     ctx.on_unload(worker.stop.set)
     threading.Thread(target=worker.run, name="session-status", daemon=True).start()
 

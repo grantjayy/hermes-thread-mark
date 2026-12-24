@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import Future
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -592,13 +593,18 @@ def test_switching_off_takes_back_only_what_it_added(chats):
 
 
 class Thread:
-    """A Discord thread: Discord writes a line for each rename, with who did it. Setting ``name`` is a person."""
+    """A Discord thread: Discord writes a line for each rename, with who did it. Setting ``name`` is a person.
+    ``wrong`` collects what must never happen, at the moment it happens."""
 
     archived = False
 
-    def __init__(self, name):
+    def __init__(self, name, clock):
         self.id, self._name, self.names, self.lines, self.limit = 777, name, [], [], 100
-        self.trouble, self.gate = None, None
+        self.trouble, self.gate, self.clock, self.wrong = None, None, clock, []
+
+    def line(self, type_, content, by):
+        return SimpleNamespace(type=type_, content=content, author=SimpleNamespace(id=by),
+                               created_at=datetime.fromtimestamp(self.clock(), UTC))
 
     @property
     def name(self):
@@ -615,10 +621,13 @@ class Thread:
     def rename(self, name, by=1):
         if name != self._name:
             self._name = name
-            self.lines.append(SimpleNamespace(type=MessageType.channel_name_change, content=name,
-                                              author=SimpleNamespace(id=by)))
+            self.lines.append(self.line(MessageType.channel_name_change, name, by))
 
     async def edit(self, *, name, reason):
+        if self.lines and not self.ours:
+            self.wrong.append(f"{name} over {self.name}")
+        if sum(m.author.id == 1 and m.created_at.timestamp() > self.clock() - 600 for m in self.lines) >= 2:
+            self.wrong.append(f"{name} is the third in ten minutes")
         if self.gate is not None:
             await self.gate.wait()
         if self.trouble == "timeout":
@@ -637,7 +646,7 @@ class Thread:
             raise _no_connection()
 
     async def history(self, limit):
-        yield SimpleNamespace(type=MessageType.default, content="hello", author=SimpleNamespace(id=42))
+        yield self.line(MessageType.default, "hello", 42)
         for line in reversed(self.lines[-limit:]):
             yield line
 
@@ -658,7 +667,7 @@ def discord_chat(chats, monkeypatch):
               '{"session_id": "thread", "session_key": "%s", "created_at": "2026-12-24T00:00:00",'
               ' "updated_at": "2026-12-24T00:00:00", "platform": "discord", "origin": {"platform": "discord",'
               ' "chat_id": "777", "chat_type": "thread", "thread_id": "777"}}' % key)
-    thread = Thread("Please write the weekly report for")
+    thread = Thread("Please write the weekly report for", lambda: chats.now)
 
     async def fetch(_id):
         return SimpleNamespace(name=thread.name, archived=thread.archived, edit=thread.edit, history=thread.history)
@@ -672,7 +681,8 @@ def discord_chat(chats, monkeypatch):
     runner = SimpleNamespace(_gateway_loop=loop, _restored_source=lambda entry: entry.origin,
                              _delivery_adapter_for=lambda source: adapter)
 
-    def settle(step=chats.pass_):
+    def settle(step=chats.pass_, later=331):  # two renames in a row never reach Discord's limit
+        chats.now += later
         for _ in range(3):
             step(runner)
             for _, future in list(chats.worker._renames.values()):
@@ -686,11 +696,13 @@ def discord_chat(chats, monkeypatch):
         chats.records = type(chats.records)(chats.tmp_path / "data")
         chats.worker = chats.worker_module.Worker(
             home=chats.home, root=chats.home, records=chats.records, enabled=lambda: chats.on, jev_key=lambda: "key",
-            redact=lambda text: text, telegram_groups=lambda: frozenset(), ask=chats._ask, clock=lambda: chats.now)
+            redact=lambda text: text, telegram_groups=lambda: frozenset(), ask=chats._ask, clock=lambda: chats.now,
+            discord_names=old.discord_names)
         return old
 
     yield SimpleNamespace(runner=runner, replace_worker=replace_worker, settle=settle, names=thread.names,
                           thread=thread, adapter=adapter, loop=loop)
+    assert thread.wrong == []
     loop.call_soon_threadsafe(loop.stop)
     runner_thread.join()
     loop.close()
@@ -760,14 +772,13 @@ def test_a_rename_that_lands_before_a_reload_is_still_cleaned(chats, discord_cha
     chats.reply("Approved?", "thread")
     chats.pass_(discord_chat.runner)
     (flying,) = chats.worker._renames.values()
-    assert flying[1].result(timeout=5)
+    assert flying[1].result(timeout=5) == 0
     discord_chat.replace_worker()
     discord_chat.settle(chats.off)
     assert discord_chat.names == ["✋ Weekly report", "Weekly report"]
 
 
 def test_a_name_the_person_gives_the_thread_after_our_rename_is_theirs(chats, discord_chat):
-    chats.records.change("thread", thread_title="x")
     chats.store.sessions.set_title("thread", "Weekly report")
     chats.turn("terminal", "completed", session_id="thread")
     discord_chat.settle()
@@ -845,37 +856,101 @@ def test_a_reload_waits_for_the_rename_that_is_still_under_way(chats, discord_ch
     chats.reply("Approved?", "thread")
     chats.pass_(discord_chat.runner)
     (_, flying), = chats.worker._renames.values()
-    while not chats.records.get("thread").thread_wait:
+    while not chats.records.get("thread").thread:
         time.sleep(0.01)
     chats.reply("✅ Done.", "thread")
     discord_chat.replace_worker()
     step = chats.off if off else chats.pass_
     step(discord_chat.runner)
-    assert not chats.worker._renames and chats.records.get("thread")
+    ((_, waiting),) = chats.worker._renames.values()
+    assert waiting.result(timeout=5) == 5 and chats.records.get("thread").thread
     thread.trouble = "lose"
     discord_chat.loop.call_soon_threadsafe(thread.gate.set)
     flying.exception(timeout=5)
     assert thread.name == "✋ Weekly report"
     thread.trouble = None
-    chats.now += 91
-    discord_chat.settle(step)
+    discord_chat.settle(step, later=670)
+    discord_chat.settle(step, later=6)  # the new worker's own wait starts when it reads the answer
     assert thread.name == ("Weekly report" if off else "✅ Weekly report")
 
 
-def test_a_name_of_ours_that_lands_late_is_corrected_and_a_persons_name_is_left(chats, discord_chat):
-    chats.reply("Approved?", "thread")
-    discord_chat.settle()
+@pytest.mark.parametrize("trouble", ["lose", "refuse", "offline", "timeout", "lose, then offline", None])
+def test_a_name_the_person_gives_after_a_failed_rename_stays(chats, discord_chat, trouble):
     chats.reply("✅ Done.", "thread")
     discord_chat.settle()
-    discord_chat.thread.rename("✋ Weekly report")
+    discord_chat.thread.trouble = trouble
+    chats.reply("Approved?", "thread")
     discord_chat.settle()
-    assert discord_chat.thread.name == "✅ Weekly report"
-    discord_chat.thread.name = "✋ Weekly report"
+    discord_chat.thread.trouble = None
+    discord_chat.thread.name = "Contract deadline Friday"
+    chats.now += 601
+    discord_chat.settle()
+    chats.reply("✅ Done.", "thread")  # a new status does not take it back either
+    discord_chat.settle()
+    assert discord_chat.thread.name == "Contract deadline Friday"
+    discord_chat.replace_worker()
+    discord_chat.settle()
+    discord_chat.settle(chats.off)
+    assert discord_chat.thread.name == "Contract deadline Friday"
+    assert chats.records.all() == {}
+
+
+def test_a_replaced_worker_that_cleans_up_late_does_not_undo_the_new_one(chats, discord_chat):
+    chats.reply("✅ Done.", "thread")
+    discord_chat.settle()
+    client, entered, resume = discord_chat.adapter._client, threading.Event(), threading.Event()
+    fetch = client.fetch_channel
+
+    async def slow(channel_id):
+        found = await fetch(channel_id)
+        entered.set()
+        await asyncio.to_thread(resume.wait, 8)
+        return found
+
+    client.fetch_channel = slow
+    chats.off(discord_chat.runner)
+    ((_, late),) = chats.worker._renames.values()
+    assert entered.wait(4)
+    client.fetch_channel = fetch
+    discord_chat.replace_worker()
+    chats.on = True
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    resume.set()
+    assert late.result(timeout=5) == 5
     discord_chat.settle()
     assert discord_chat.thread.name == "✋ Weekly report"
-    asked = chats.worker._renames
-    chats.pass_(discord_chat.runner)
-    assert not asked  # looked at once, not on each pass
+    discord_chat.settle(chats.off)
+    assert discord_chat.thread.name == "Weekly report"
+    assert chats.records.all() == {}
+
+
+def test_a_third_rename_in_ten_minutes_waits_and_sends_the_newest_title(chats, discord_chat):
+    for reply in ("Approved?", "✅ Done.", "Approved?", "⏳ Running."):
+        chats.reply(reply, "thread")
+        discord_chat.settle(later=1)
+    assert discord_chat.names == ["✋ Weekly report", "✅ Weekly report"]
+    discord_chat.settle(later=670)
+    assert discord_chat.names == ["✋ Weekly report", "✅ Weekly report", "⏳ Weekly report"]
+
+
+def test_discord_names_can_be_switched_off_alone(chats, discord_chat):
+    asked, client = [], discord_chat.adapter._client
+    fetch = client.fetch_channel
+    client.fetch_channel = lambda channel_id: asked.append(channel_id) or fetch(channel_id)
+    chats.worker.discord_names = lambda: False
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    assert chats.store.sessions.get_title("thread") == "✋ Weekly report"
+    assert chats.pinned("thread")
+    assert asked == []  # never on: Discord is not even read
+    chats.worker.discord_names = lambda: True
+    discord_chat.settle()
+    assert discord_chat.thread.name == "✋ Weekly report"
+    chats.worker.discord_names = lambda: False
+    discord_chat.settle()
+    assert discord_chat.thread.name == "Weekly report"
+    assert chats.store.sessions.get_title("thread") == "✋ Weekly report"
 
 
 @pytest.mark.parametrize("retried", [True, False])
