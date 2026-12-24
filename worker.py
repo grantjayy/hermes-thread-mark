@@ -1,0 +1,543 @@
+"""Keeps each chat's title, pin and Discord thread name equal to the chat's real state.
+
+One daemon thread per profile, only in the gateway process that serves the profile. Each pass reads the
+state Hermes already holds (turns, open prompts, replies, watches, read marks) and corrects what differs,
+so a restart, a rename or a missed change heals on the next pass.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sqlite3
+import sys
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import Future
+from contextlib import closing
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, NamedTuple
+
+from .judge import ask_jev, marked_status, needs_jev, verdict
+from .records import Record, Records, Written
+from .titles import NEEDS_YOU, STOPPED, TO_READ, WAITING, compose_title
+
+logger = logging.getLogger(__name__)
+
+TICK_SECONDS = 2.0
+# Time alone changes some states (a pin that expires), so an unchanged store is still read this often.
+IDLE_PASS_SECONDS = 30.0
+READ_PIN_SECONDS = 86400
+# A question nobody answered for this long is history, not something that needs the person now.
+OLD_SECONDS = 90 * 86400
+RETRY_SECONDS = 60.0
+RETRY_MAX_SECONDS = 3600.0
+# Discord allows about two name changes per thread every ten minutes.
+THREAD_RETRY_SECONDS = 600.0
+TITLE_LIMIT = 100
+THREAD_NAME_LIMIT = 100
+_CHATS = ("local", "gui", "cli", "tui", "discord", "telegram")
+_NOT_A_PERSONS = ("cron", "kanban", "subagent", "oneshot", "tool", "webhook", "bot_room", "a2a")
+_OUTSIDE_WATCHES = frozenset({"slack", "gmail_thread", "gmail_query", "sms"})
+_ELIGIBLE = (
+    f"archived = 0 AND hidden = 0 AND source IN ({','.join(repr(s) for s in _CHATS)})"
+    f" AND COALESCE(created_source, '') NOT IN ({','.join(repr(s) for s in _NOT_A_PERSONS)})"
+    " AND COALESCE(end_reason, '') != 'compression' AND COALESCE(title, '') != 'Bot Chat'")
+
+
+class Served(NamedTuple):
+    """The running gateway, this profile's session authority and its store."""
+
+    runner: Any
+    authority: Any
+    store: Any
+
+
+class Reply(NamedTuple):
+    text: str
+    at: float  # also the reply's identity: compression copies a row with its time
+
+
+@dataclass(frozen=True)
+class Chat:
+    id: str
+    root: str
+    source: str
+    title: str
+    pinned: bool
+    read_at: float
+    parent: str
+    session_key: str
+
+
+class Worker:
+    def __init__(self, *, home: Path, root: Path, records: Records, enabled: Callable[[], bool],
+                 jev_key: Callable[[], str], redact: Callable[[str], str],
+                 telegram_groups: Callable[[], frozenset[str]],
+                 ask: Callable[[str, str], dict[str, float]] = ask_jev, clock: Callable[[], float] = time.time) -> None:
+        self.home, self.root, self.records = home, root, records
+        self.enabled, self.jev_key, self.redact, self.telegram_groups = enabled, jev_key, redact, telegram_groups
+        self.ask, self.clock = ask, clock
+        self.stop = threading.Event()
+        self._renames: dict[str, tuple[str, Future[bool]]] = {}
+        # root -> (title Discord refused, failures in a row, when to try again)
+        self._refused: dict[str, tuple[str, int, float]] = {}
+
+    # Loop
+
+    def run(self) -> None:
+        from hermes_constants import set_hermes_home_override
+
+        set_hermes_home_override(self.home)  # this thread belongs to one profile
+        db, seen, passed_at = None, None, 0.0
+        while not self.stop.wait(TICK_SECONDS):
+            try:
+                served = self._served()
+                if served is None:
+                    continue
+                db = db or self._read_only(self.home / "state.db")
+                if not self.enabled():
+                    self.restore(db, served)
+                    seen = None
+                    continue
+                asked = self._asked(served.authority)
+                now, current = self.clock(), (db.execute("PRAGMA data_version").fetchone()[0], asked)
+                if current == seen and now - passed_at < IDLE_PASS_SECONDS and not self._renames:
+                    continue
+                seen, passed_at = current, now
+                self.sweep(db, served, asked)
+            except Exception:
+                if not self.stop.is_set():
+                    logger.exception("session status: pass failed")
+        if db is not None:
+            db.close()
+
+    @staticmethod
+    def _read_only(path: Path) -> sqlite3.Connection:
+        db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, check_same_thread=False)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def _served(self) -> Served | None:
+        """Set while this process is the gateway that serves the profile."""
+        run = sys.modules.get("gateway.run")
+        runner = run._gateway_runner_ref() if run is not None else None
+        if runner is None:
+            return None
+        from gateway.session_authorities import authority_for_home, serving_authorities
+        from gateway.session_persistence import authority_persistence
+
+        authority = authority_for_home(runner, self.home)
+        if authority is None or not any(a is authority for a in serving_authorities(runner)):
+            return None
+        return Served(runner, authority, authority_persistence(authority))
+
+    def _active(self) -> bool:
+        return not self.stop.is_set() and self.enabled()
+
+    def sweep(self, db: sqlite3.Connection, served: Served, asked: frozenset[str] | None = None) -> None:
+        asked = self._asked(served.authority) if asked is None else asked
+        outside = self._outside_watches()
+        titled = [r["id"] for r in db.execute(f"SELECT id FROM sessions WHERE {_ELIGIBLE} AND title IS NOT NULL")]
+        # An untitled chat has nothing to show a status on; it matters while it asks, or while our pin is on it.
+        untitled = {served.store.lineage.tip(owner) for owner in asked} | {
+            served.store.lineage.tip(root) for root, record in self.records.all().items() if record.pinned}
+        for chat_id in dict.fromkeys([*titled, *sorted(untitled)]):
+            if not self._active():
+                return
+            try:
+                self._update(db, served, chat_id, asked, outside)
+            except Exception:
+                if self.stop.is_set():
+                    return
+                logger.exception("session status: chat %s failed", chat_id)
+
+    # Reading
+
+    @staticmethod
+    def _asked(authority: Any) -> frozenset[str]:
+        """The conversations whose turn is held by an open approval, question or other prompt."""
+        from gateway.session_server_requests import open_requests
+
+        return frozenset(
+            owner for owner, live in list(authority.sessions.items())
+            if live.controls.waiting_kinds() or open_requests(live.event_stream, owner))
+
+    def _chat(self, db: sqlite3.Connection, chat_id: str, root: str) -> Chat | None:
+        """The chat as it is now, or ``None`` once it is archived, hidden or not the person's own."""
+        row = db.execute("SELECT id, source, title, pinned, last_read_at, parent_session_id, session_key, chat_id,"
+                         f" chat_type FROM sessions WHERE id = ? AND {_ELIGIBLE}", (chat_id,)).fetchone()
+        if row is None:
+            return None
+        # A Telegram group with other members is not the owner's chat.
+        if row["source"] == "telegram" and row["chat_type"] != "dm" and row["chat_id"] not in self.telegram_groups():
+            return None
+        return Chat(id=row["id"], root=root, source=row["source"], title=row["title"] or "", pinned=bool(row["pinned"]),
+                    read_at=row["last_read_at"] or 0.0, parent=row["parent_session_id"] or "",
+                    session_key=row["session_key"] or "")
+
+    def _outside_watches(self) -> set[str]:
+        """Session ids and keys with a live hermes-watchers wait on a person outside."""
+        found: set[str] = set()
+        for path in (self.home / "plugin-data").glob("*hermes-watchers*/watches.sqlite3"):
+            with closing(self._read_only(path)) as db:
+                for row in db.execute("SELECT session_key, session_id, owner_session, condition FROM watches"
+                                      " WHERE state = 'watching'"):
+                    if json.loads(row["condition"]).get("kind") in _OUTSIDE_WATCHES:
+                        found.update((row["session_key"], row["session_id"], row["owner_session"]))
+        return found - {"", None}
+
+    def _record(self, store: Any, chat: Chat) -> Record:
+        record = self.records.get(chat.root)
+        if record is not None:
+            return record
+        parent = self.records.get(conversation(store, chat.parent)[0]) if chat.parent else None
+        if parent is not None:
+            return Record(written=parent.written)  # a branch copied the title only
+        return Record(found_wait="wait" in Record().parts(chat.title)[0])
+
+    @staticmethod
+    def _last_reply(db: sqlite3.Connection, store: Any, lineage: tuple[str, ...]) -> Reply | None:
+        """The newest reply as the person sees it. Hermes's own display rules decide what is shown: not a hidden
+        draft, an undone turn or a compaction summary. A silent wake and the partial text of a stopped turn are
+        no replies either."""
+        from agent.compaction_display import project_compaction_message_for_display
+        from gateway.response_filters import is_intentional_silence_response, strip_trailing_silence_marker
+        from gateway.session_controls import model_only
+        from session_rules.turns import flatten_message_text
+
+        for session_id in reversed(lineage):
+            before = sys.maxsize
+            while (row := db.execute(
+                    "SELECT id FROM messages WHERE session_id = ? AND id < ? AND role = 'assistant'"
+                    " AND (active = 1 OR compacted = 1) AND tool_calls IS NULL"
+                    " AND COALESCE(display_kind, '') IN ('', 'failed_turn')"
+                    " AND COALESCE(finish_reason, '') != 'interrupted' ORDER BY id DESC LIMIT 1",
+                    (session_id, before)).fetchone()) is not None:
+                before = row["id"]
+                stored = store.messages.read_display_message(session_id, before, include_lineage=False)
+                shown = None if stored is None else project_compaction_message_for_display(stored.as_wire_row())
+                if shown is None or shown.get("display_kind") == "hidden" or model_only(shown):
+                    continue
+                text = flatten_message_text(shown.get("content")).strip()
+                if text and not is_intentional_silence_response(text):
+                    return Reply(strip_trailing_silence_marker(text), stored.timestamp)
+        return None
+
+    @staticmethod
+    def _turn(db: sqlite3.Connection, store: Any, lineage: tuple[str, ...], reply: Reply | None) -> tuple[bool, bool]:
+        """``(working on the person's message, their last turn stopped and nothing was said since)``."""
+        owner = lineage[0]  # compression moves the transcript, never the queue
+        # Only ``seq`` here: ``outcome`` is stored behind the message payload, which can be megabytes per row.
+        theirs = db.execute(
+            "SELECT seq FROM session_admissions WHERE target_session_id = ? AND principal_id NOT LIKE 'automation:%'"
+            " AND principal_id != 'cron-owner' ORDER BY seq DESC", (owner,)).fetchall()
+        for (seq,) in theirs:
+            row = db.execute("SELECT request_id, status, outcome, owner_epoch, generation FROM session_admissions"
+                             " WHERE seq = ?", (seq,)).fetchone()
+            if row is None or row["outcome"] == "cancelled":
+                continue
+            if row["status"] == "queued" and row["request_id"] in store.admissions.queue_hold(session_id=owner):
+                continue  # Stop holds it: nothing runs until the person resumes
+            if row["status"] in ("queued", "started"):
+                return True, False
+            if row["outcome"] in ("steered", "steering"):  # it joined a turn that was already running
+                return db.execute("SELECT 1 FROM session_admissions WHERE target_session_id = ? AND status = 'started'"
+                                  " AND seq < ?", (owner, seq)).fetchone() is not None, False
+            if row["status"] != "unknown" and row["outcome"] not in ("interrupted", "failed"):
+                return False, False
+            # A message that joined a running turn ends with it; only the turn's own row has the mark.
+            mark = db.execute("SELECT MAX(transcript_mark) FROM session_admissions WHERE target_session_id = ?"
+                              " AND owner_epoch = ? AND generation = ?",
+                              (owner, row["owner_epoch"], row["generation"])).fetchone()[0]
+            if reply is None or mark is None:
+                return False, reply is None
+            return False, db.execute(
+                f"SELECT 1 FROM messages WHERE session_id IN ({','.join('?' * len(lineage))}) AND timestamp = ?"
+                " AND role = 'assistant' AND id <= ?", (*lineage, reply.at, mark)).fetchone() is not None
+        return False, False
+
+    def _judge(self, db: sqlite3.Connection, store: Any, chat: Chat, lineage: tuple[str, ...], record: Record,
+               reply: Reply) -> Record | None:
+        """*record* with what the reply says; ``None`` when the chat changed before Jev could be asked. No database
+        read stays open while Jev is asked."""
+        if reply.at != record.reply_at:
+            record = replace(record, reply_at=reply.at, marked=marked_status(reply.text), answers=None, ask_after=0.0,
+                             ask_failures=0, pin_refused=False)
+            if not needs_jev(record.marked, reply.text):
+                return record
+        elif not record.ask_after or self.clock() < record.ask_after:
+            return record
+        try:
+            key, text = self.jev_key(), self.redact(reply.text)
+            # Both can take time. Nothing leaves for a chat archived, undone or switched off meanwhile.
+            if not self._active() or self._chat(db, chat.id, chat.root) is None or self._last_reply(db, store, lineage) != reply:
+                return None
+            answers = self.ask(text, key)
+        except Exception as exc:
+            failures = record.ask_failures + 1
+            delay = min(RETRY_SECONDS * 2 ** (failures - 1), RETRY_MAX_SECONDS)
+            logger.warning("session status: Jev failed for %s (%s), again in %.0fs", chat.id, type(exc).__name__, delay)
+            return replace(record, ask_after=self.clock() + delay, ask_failures=failures)
+        return replace(record, answers=answers, ask_after=0.0, ask_failures=0)
+
+    # Deciding
+
+    def _update(self, db: sqlite3.Connection, served: Served, chat_id: str, asked: frozenset[str],
+                outside: set[str]) -> None:
+        lineage = conversation(served.store, chat_id)
+        if lineage[-1] != chat_id:
+            return  # a middle piece of a conversation that goes on under another id
+        root = lineage[0]
+        chat = self._chat(db, chat_id, root)
+        if chat is None:
+            return
+        before = self._record(served.store, chat)
+        reply = self._last_reply(db, served.store, lineage) if chat.title else None
+        record = (self._judge(db, served.store, chat, lineage, before, reply) if reply
+                  else replace(before, reply_at=0.0, marked="", answers=None))
+        if record is None:
+            return
+        # Asking Jev takes time: the chat can be archived, renamed or pinned meanwhile, and we can be switched off.
+        chat = self._chat(db, chat_id, root)
+        if chat is None or not self._active():
+            return
+        waits = root in asked
+        working, stopped = self._turn(db, served.store, lineage, reply)
+        judged = verdict(record.marked, record.answers)
+        status = (NEEDS_YOU if waits else WAITING if working else STOPPED if stopped else judged.status if reply else "")
+        auto_wait = judged.outside or not outside.isdisjoint((*lineage, chat.session_key))
+        # Only what this pass judged is saved; /mark and the writes below own the other fields.
+        first = {} if self.records.get(root) else {"written": before.written, "found_wait": before.found_wait}
+        record = self.records.change(
+            root, auto_wait=auto_wait, pin_refused=record.pin_refused, reply_at=record.reply_at, marked=record.marked,
+            answers=record.answers, ask_after=record.ask_after, ask_failures=record.ask_failures, **first)
+        # Telegram posts a line in the topic for each rename, so a topic keeps its last status during a turn.
+        busy = working and not waits
+        shown = record.written.status if busy and chat.source == "telegram" else status
+        if chat.title:
+            chat = self._title(served.store, chat, record, shown)
+        age = self.clock() - record.reply_at
+        self._pin(served.store, chat, record, waits or bool(chat.title) and (
+            status == NEEDS_YOU and age < OLD_SECONDS
+            or status == TO_READ and age < READ_PIN_SECONDS and chat.read_at <= record.reply_at))
+        if chat.source == "discord" and chat.title and not busy:
+            self._sync_thread(served.runner, chat, chat.title)
+
+    # Writing
+
+    def _title(self, store: Any, chat: Chat, record: Record, status: str) -> Chat:
+        marks, _, base = record.parts(chat.title)
+        own = {m for m in marks if m != "wait"} | ({"wait"} if record.manual_wait else set())
+        status = status if base else ""  # a title that is only marks belongs to an untitled chat
+        wanted = compose_title(own | ({"wait"} if record.auto_wait else set()), status, base)
+        if len(wanted) > TITLE_LIMIT:
+            status, wanted = "", compose_title(own, "", base)
+        if wanted == chat.title or record.written[:2] == (chat.title, wanted):
+            return chat
+        if not wanted and not record.written.title:
+            return chat  # a title of only a ⏱️ that we never touched
+        title = self._write_title(store, chat, Written(wanted, wanted, status, base))
+        if title is None:
+            return chat
+        logger.info("session status: %s now %s", chat.id, status or "without a status")
+        return replace(chat, title=title)
+
+    def _write_title(self, store: Any, chat: Chat, new: Written, *, closed_too: bool = False) -> str | None:
+        """Replace exactly the title that was read and keep its provenance, in one transaction: a rename or an
+        archive that lands in between wins, and an automatic title can still improve itself. An empty title leaves
+        the chat untitled again. Returns the title now on the chat, or ``None`` when nothing was written."""
+        if len(new.title) > TITLE_LIMIT:
+            return None
+        self.records.change(chat.root, trying=new)
+        try:
+            done = store.sessions._store.holder()._execute_write(lambda conn: conn.execute(
+                "UPDATE sessions SET title = ?, title_source = CASE WHEN ? THEN title_source END"
+                " WHERE id = ? AND title = ? AND (? OR archived = 0 AND hidden = 0)",
+                (new.title or None, bool(new.title), chat.id, chat.title, closed_too)).rowcount)
+        except sqlite3.IntegrityError:  # another chat has this exact title
+            numbered = store.sessions.next_title_in_lineage(new.title)
+            return None if numbered == new.title else self._write_title(
+                store, chat, new._replace(title=numbered), closed_too=closed_too)
+        self.records.change(chat.root, trying=Written(), **({"written": new} if done else {}))
+        return new.title if done else None
+
+    def _pin(self, store: Any, chat: Chat, record: Record, pin: bool) -> None:
+        if record.pinned and not chat.pinned:  # the person unpinned it
+            self.records.change(chat.root, pinned=False, pin_refused=True)
+        elif pin and not chat.pinned and not record.pin_refused:
+            if _flip_pin(store, chat.id, True):
+                self.records.change(chat.root, pinned=True)
+        elif not pin and record.pinned:
+            _flip_pin(store, chat.id, False)
+            self.records.change(chat.root, pinned=False)
+
+    def _sync_thread(self, runner: Any, chat: Chat, title: str, *, leave: bool = False) -> None:
+        """Give the Discord thread this title. One rename per thread is in flight, the newest title next. With
+        *leave* (switched off) only a name of ours is replaced."""
+        root = chat.root
+        if (flying := self._renames.get(root)) is not None:
+            name, future = flying
+            if not future.done():
+                return
+            del self._renames[root]
+            if not future.cancelled() and future.exception() is None and future.result():
+                self._refused.pop(root, None)
+            else:
+                failures = self._refused.get(root, ("", 0, 0.0))[1] + 1
+                delay = min(THREAD_RETRY_SECONDS * 2 ** (failures - 1), RETRY_MAX_SECONDS)
+                self._refused[root] = (name, failures, self.clock() + delay)
+        record = self.records.get(root)
+        if record is None or not record.thread_names if leave else record.thread_title == title:
+            return
+        refused, _, after = self._refused.get(root, ("", 0, 0.0))
+        if refused == title and self.clock() < after:
+            return
+        entry_json = self._route(chat.id, chat.session_key)
+        loop = getattr(runner, "_gateway_loop", None)
+        if entry_json is None or loop is None:
+            return
+        self._renames[root] = (title, asyncio.run_coroutine_threadsafe(
+            self._rename_thread(runner, entry_json, root, title, leave), loop))
+
+    async def _rename_thread(self, runner: Any, entry_json: dict[str, Any], root: str, title: str, leave: bool) -> bool:
+        """Rename through the bot that serves the thread; False when it cannot be done now. Not through
+        ``adapter.rename_thread``, which cuts a name at 80 characters where Discord takes 100."""
+        from aiohttp import ClientConnectorError
+        from gateway.session import SessionEntry
+
+        source = runner._restored_source(SessionEntry.from_dict(entry_json))
+        adapter = runner._delivery_adapter_for(source)
+        client = getattr(adapter, "_client", None)
+        if client is None or self.stop.is_set():
+            return False
+        # Asked from Discord: the client's own copy lags behind an edit.
+        thread = await client.fetch_channel(int(source.thread_id))
+        # Ours is only what the thread shows now: a name that was replaced since is not ours if it comes back.
+        noted = (await asyncio.to_thread(self.records.get, root) or Record()).thread_names
+        names = (thread.name,) if thread.name in noted else ()
+
+        async def keep(**values: Any) -> None:
+            await asyncio.to_thread(self.records.change, root, **values)
+
+        async def edit(name: str) -> None:
+            # Without a title the thread counts as out of step until a later look confirms what it shows.
+            await keep(thread_names=(*names, name), thread_title="")
+            # The thread's name is part of the agent's cached prompt: the agent keeps seeing the one it knows.
+            renames, thread_id = adapter._semantic_thread_renames, str(source.thread_id)
+            try:
+                with renames.attempt(thread_id, renames.display_name(thread_id, thread.name), name):
+                    await thread.edit(name=name, reason="Hermes chat title")
+            except Exception as exc:
+                # Only a refusal, or no connection at all, proves that nothing changed. After a lost answer the
+                # next look at the thread tells.
+                if isinstance(exc, ClientConnectorError) or 400 <= (getattr(exc, "status", None) or 0) < 500:
+                    await keep(thread_names=names)
+                raise
+
+        if names != noted:
+            await keep(thread_names=names)
+        if leave and (thread.archived or not names):
+            await keep(thread_names=())  # closed, or a person renamed it: leave it
+            return True
+        if thread.archived:  # renaming would bring a closed thread back
+            return False
+        was, short, name = thread.name, _shortened(title), title
+        if was != title:
+            try:
+                await edit(title)
+            except Exception as exc:
+                # Discord does not say how it counts emoji towards 100, so the short form waits for a refusal.
+                if getattr(exc, "status", None) != 400 or short == title:
+                    raise
+                name = short
+                if was != short:
+                    await edit(short)
+            if was != name:
+                names = (name,)
+        await keep(thread_title=title, thread_names=() if leave else names)
+        return True
+
+    def _route(self, chat_id: str, session_key: str) -> dict[str, Any] | None:
+        """The gateway's routing entry when it still sends that thread to this chat."""
+        with closing(self._read_only(self.root / "state.db")) as db:
+            row = db.execute("SELECT entry_json FROM gateway_routing WHERE session_key = ? ORDER BY updated_at DESC",
+                             (session_key,)).fetchone()
+        entry = json.loads(row["entry_json"]) if row else None
+        return entry if entry and entry.get("session_id") == chat_id else None
+
+    def restore(self, db: sqlite3.Connection, served: Served) -> None:
+        """Switched off: take back exactly the emoji, pins and thread names this plugin added. A ⏱️ the person
+        set with /mark stays known, so switching on again does not take it over."""
+        for root, record in self.records.all().items():
+            if record == Record(manual_wait=True):
+                continue
+            chat_id = served.store.lineage.tip(root)
+            row = db.execute("SELECT source, title, pinned, session_key FROM sessions WHERE id = ?",
+                             (chat_id,)).fetchone()
+            if row is None:
+                self.records.drop(root)
+                continue
+            chat = Chat(chat_id, root, row["source"], row["title"] or "", bool(row["pinned"]), 0.0, "",
+                        row["session_key"] or "")
+            title = chat.title
+            if title and (record.written.title or record.trying.title):
+                marks, _, base = record.parts(title)
+                keep = [m for m in marks if m != "wait" or record.manual_wait or record.found_wait]
+                plain = compose_title(keep, "", base)
+                if plain != title:
+                    title = self._write_title(served.store, chat, Written(plain, plain, "", base), closed_too=True)
+                    if title is None:
+                        continue
+                self.records.change(root, written=Written(), trying=Written())
+            if record.pinned:
+                _flip_pin(served.store, chat_id, False)
+                self.records.change(root, pinned=False)
+            if title and (root in self._renames or record.thread_names not in ((), (title,))):
+                self._sync_thread(served.runner, chat, title, leave=True)
+                if root in self._renames or root in self._refused:
+                    continue  # forgotten once Discord has the plain name
+            self.records.drop(root)
+            if record.manual_wait:
+                self.records.change(root, manual_wait=True)
+
+
+def conversation(store: Any, chat_id: str) -> tuple[str, ...]:
+    """The sessions compression made of one conversation, first to current. ``lineage.lineage`` walks down by age
+    and can miss the current one when two sessions continue the same parent, so this walks up and takes the chain
+    Hermes itself resumes. *chat_id* is not in it when the conversation goes on elsewhere."""
+    from persistence.sqlite.conversation._store.compression import _is_compression_child_row
+    from persistence.sqlite.conversation._store.sessions import get_session
+
+    holder = store.sessions._store.holder()
+    row, seen = get_session(holder, chat_id), {chat_id}
+    while row and _is_compression_child_row(holder, row) and row["parent_session_id"] not in seen:
+        row = get_session(holder, row["parent_session_id"])
+        seen.add(row["id"])
+    return tuple(store.lineage.chain(row["id"])) if row else (chat_id,)
+
+
+def _flip_pin(store: Any, chat_id: str, pinned: bool) -> bool:
+    """Change the pin of the whole compression lineage, only if it is not already so. A closed chat is never pinned."""
+    from persistence.sqlite.conversation._store.sessions import _set_lineage_column_in_transaction
+
+    holder = store.sessions._store.holder()
+
+    def write(conn: sqlite3.Connection) -> bool:
+        ready = conn.execute("SELECT 1 FROM sessions WHERE id = ? AND pinned = ? AND (pinned OR archived = 0 AND"
+                             " hidden = 0)", (chat_id, int(not pinned))).fetchone()
+        return ready is not None and bool(
+            _set_lineage_column_in_transaction(holder, conn, "pinned", chat_id, int(pinned)))
+
+    return holder._execute_write(write)
+
+
+def _shortened(title: str) -> str:
+    from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
+
+    if utf16_len(title) <= THREAD_NAME_LIMIT:
+        return title
+    return _prefix_within_utf16_limit(title, THREAD_NAME_LIMIT - 3).rstrip() + "..."

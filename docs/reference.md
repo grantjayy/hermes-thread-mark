@@ -2,7 +2,7 @@
 
 ## Title rules
 
-- Marks appear in this order: 🔺 🐌 ⏱️ 🔁 💻. A space separates each mark from the rest of the title.
+- Marks appear in this order: 🔺 🐌 ⏱️ 🔁 💻. The marks and the status touch each other. One space separates them from the title, unless the title starts with its own emoji.
 - The parser accepts an existing ⏱ without its emoji presentation suffix. It deduplicates marks and accepts marks with no spaces between them.
 - The plugin applies words left to right. `clear low` removes all active marks, then adds 🐌. Invalid words leave the title unchanged.
 - A title longer than the store's limit is refused, with no change. Clearing every mark from a title that held only marks leaves the chat untitled.
@@ -12,6 +12,26 @@
 `register_command` adds `/mark` with `busy_policy="dispatch"`, so the host runs it at once while a turn runs. The Discord adapter mirrors it into the slash picker and sends a picked command through the same plugin dispatch as typed text.
 
 The handler receives `session_id` from the host's plugin command dispatch. It reads and writes the title through `gateway.run._gateway_runner_ref().persistence` (`sessions.get_title` and `sessions.set_title`, the store calls behind `/title`). The title write is one compare-and-swap transaction, so a competing rename loses instead of being overwritten. The tests check these integration points against the real gateway.
+
+## Session status
+
+One daemon thread per profile (`worker.py`) runs only in the gateway process that serves the profile. Every two seconds it checks whether `state.db` changed, reads each open titled chat and corrects what differs. A restart or a missed event heals on the next pass. Scheduled jobs, subagents, archived and hidden chats, other platforms and Telegram groups outside `telegram.free_response_chats` are never touched.
+
+- **Working and stopped** come from `session_admissions` of the conversation's first session, because compression moves the transcript and not the queue. Only messages from a person count. A message that Stop holds is not work.
+- **Open prompts** are read from the running gateway on every pass, so a reload keeps them.
+- **The reply** is the newest one the person can see: hidden drafts, undone turns, silent wakes and the partial text of a stopped turn are never read. Fixed rules (`judge.marked_status`) decide first, then TypeSafe Jev. The model version and thresholds are pinned together in `judge.py`; check them against real replies before you change either.
+- **Jev failures** show 👀 for an unmarked reply and retry with growing delays. After each answer the worker reads the chat again, so an archive, a rename, a pin or a switch-off in between wins.
+- **Outside waits** are a live `hermes-watchers` watch on Slack, Gmail or SMS, or Jev's answer about the last reply.
+- **What is a reply** follows Hermes's own display rules (`read_display_message` and the compaction projection).
+- **Titles** are written with one compare-and-swap on the exact title that was read. Provenance is kept, so an automatic title can still improve. A title without room for the status stays as the person wrote it. A renamed title that still starts with the status the plugin wrote counts as an edit of the words behind it, because the apps open a rename with the whole title.
+- **Pins** are not made for a question older than 90 days. An untitled chat is pinned only while a prompt is open.
+- **One record per conversation**, by the id of its first session, because compression gives a chat new ids. Only the current end of a conversation gets a status.
+- **Records** in `status.sqlite3` in the plugin's data directory hold the titles, pins and exact thread names the plugin set. A thread name is recorded before it is sent, and it stops being ours once the thread shows another one. After a lost answer from Discord the next look at the thread decides. Switching off uses them, also for the Discord thread, unless a person renamed it.
+- **Discord** renames go through the serving bot's client, one at a time per thread, with the newest title next. The adapter keeps showing the agent the thread name it already knows, so its cached prompt survives. Archived threads are not renamed. The full title is tried first and shortened only when Discord refuses it.
+
+A Telegram topic keeps its last status while the agent works, because a tool that copies titles to topics would post a line for each rename.
+
+The worker reads these internals, covered by `tests/test_status.py`: the `sessions`, `messages`, `session_admissions` and `gateway_routing` tables, the session store's holder and lineage pin write, the gateway's session authorities with their live prompts, and the Discord adapter's client and `_semantic_thread_renames`.
 
 ## Run the tests
 
