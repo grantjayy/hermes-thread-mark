@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import re
 import sqlite3
 import threading
 import time
@@ -51,6 +52,10 @@ class Chats:
     def sql(self, query, *values):
         with sqlite3.connect(self.home / "state.db") as db:
             return db.execute(query, values).lastrowid
+
+    def title_now(self, session_id):
+        with sqlite3.connect(self.home / "state.db") as db:
+            return db.execute("SELECT title FROM sessions WHERE id = ?", (session_id,)).fetchone()[0]
 
     def add(self, session_id, title, source="local"):
         _session_store(self.tmp_path, session_id, title, source=source).close()
@@ -1352,6 +1357,69 @@ def test_another_chat_with_the_same_words_leaves_the_persons_wait(chats, plugin,
     assert chats.records.threads() == {}
 
 
+def test_another_chat_whose_title_the_thread_already_shows_leaves_the_persons_wait(chats, plugin,  # noqa: F811
+                                                                                   discord_chat, monkeypatch):
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    asyncio.run(plugin.module.mark_session_title("wait", "thread", chats.records))
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    discord_chat.thread.trouble = "forbidden"
+    chats.reply("✅ Done.", "thread")  # frees the title, and Discord does not get to see it
+    discord_chat.settle()
+    discord_chat.thread.trouble = None
+    _next_chat(chats, "Weekly report")
+    _watch(chats, "sms", session_id="next")
+    chats.reply("Approved?", "next")
+    discord_chat.settle(later=3601)
+    assert chats.store.sessions.get_title("next") == "⏱️✋ Weekly report" == discord_chat.thread.name
+    assert len(discord_chat.names) == 1  # sent by the first chat only
+    discord_chat.replace_worker()
+    discord_chat.settle(chats.off, later=601)
+    assert discord_chat.thread.name == "⏱️ Weekly report"
+    assert chats.records.threads() == {}
+
+
+@pytest.mark.parametrize("end", ["off", "names off"])
+@pytest.mark.parametrize("theirs", [True, False])
+def test_a_wait_that_changes_hands_while_the_history_is_read(chats, plugin, discord_chat, monkeypatch, theirs,  # noqa: F811
+                                                             end):
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+
+    def toggle():
+        asyncio.run(plugin.module.mark_session_title("wait", "thread", chats.records))
+
+    if not theirs:
+        toggle()
+    _watch(chats, "sms", session_id="thread")
+    chats.reply("Approved?", "thread")
+    discord_chat.settle()
+    thread = discord_chat.thread
+    assert thread.name == "⏱️✋ Weekly report"
+    thread.talk(300)
+    left = iter([toggle])
+
+    def reading():
+        for once in left:
+            worker_thread = threading.Thread(target=once)  # the command runs beside the reading
+            worker_thread.start()
+            worker_thread.join()
+
+    thread.reading = reading
+    if end == "names off":
+        chats.worker.discord_names = lambda: False
+    discord_chat.settle(chats.pass_ if end == "names off" else chats.off, later=601)
+    thread.reading = lambda: None
+    discord_chat.replace_worker()
+    discord_chat.settle(chats.off, later=601)
+    title = "⏱️ Weekly report" if theirs else "Weekly report"
+    assert chats.store.sessions.get_title("thread") == title == thread.name
+    assert chats.records.threads() == {}
+
+
 @pytest.mark.parametrize("reload", [True, False])
 @pytest.mark.parametrize("theirs", [True, False])
 def test_a_wait_that_changes_hands_before_discord_answers(chats, plugin, discord_chat, monkeypatch, theirs,  # noqa: F811
@@ -1502,7 +1570,7 @@ def test_a_rename_whose_answer_got_lost_is_still_cleaned(chats, discord_chat, re
 
 @pytest.mark.parametrize("seed", range(12))
 def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin, discord_chat, monkeypatch,  # noqa: F811
-                                                                   seed):
+                                                                   request, seed):
     """Refusals, lost answers, half-read histories, reloads, /new, /resume, compression, marks and renames by a
     person in any order: switching off leaves a name of the person alone, takes our status off the thread without
     bringing back the name of an earlier chat, and gives the Hermes titles back at once."""
@@ -1511,6 +1579,9 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
     import gateway.run as gateway_run
 
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    commands = asyncio.new_event_loop()
+    threading.Thread(target=commands.run_forever, daemon=True).start()
+    request.addfinalizer(lambda: commands.call_soon_threadsafe(commands.stop))
     pick, thread, number, used, send = random.Random(seed), discord_chat.thread, 0, set(), discord_chat.thread.edit
     # The conversations that had the thread, the one that has it, and which conversation used which words.
     talks, now = [SimpleNamespace(tip="thread", words="Weekly report", marks=set())], 0
@@ -1523,18 +1594,43 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
 
     def owner(name):
         """The words in a name; the longest match, because a person's own ⚠️ belongs to them."""
+        name = re.sub(r" #\d+$", "", name)  # Hermes numbers a title that another chat has
         return max((words for words in whose if name.endswith(words)), key=len, default=None)
+
+    command = threading.RLock()
+
+    def toggle(mark, talk):
+        """Every /mark runs on the gateway's one loop, one at a time, and is over before titles are compared."""
+        with command:
+            answer = asyncio.run_coroutine_threadsafe(
+                plugin.module.mark_session_title(mark, talk.tip, chats.records), commands).result(timeout=10)
+            if not answer.startswith("Could not"):  # another chat can have that title
+                talk.marks = set() if mark == "clear" else talk.marks ^ {mark}
+
+    def kept():
+        """Whether every Hermes title is the person's own."""
+        with command:
+            titles = [(chats.store.sessions.get_title(t.tip), title(t)) for t in talks]
+        return [(got, own) for got, own in titles if got != own and re.sub(r" #\d+$", "", got) != own]
 
     look = thread.look
 
     def looked():  # the worker checks the switch right after its last look
-        nonlocal was_on
+        nonlocal was_on, own_wait
         was_on = chats.on
         look()
+        sender = sent_by.get(thread.name)
+        record = sender and chats.records.get(chats.worker_module.conversation(chats.store, sender.tip)[0])
+        own_wait = sender and bool(record and record.manual_wait)
 
     async def edit(*, name, reason):
         if not was_on and owner(name) != owner(thread.name):
             thread.wrong.append(f"{name} has other words than {thread.name}")
+        if not was_on and own_wait is not None and ("⏱️" in name) != ("⏱️" in thread.name and own_wait):
+            thread.wrong.append(f"{name} over {thread.name}, and the person's own wait is {own_wait}")
+        if was_on:
+            by = [t for t in talks if chats.title_now(t.tip) == name]
+            sent_by[name] = by[0] if len(by) == 1 else None
         await send(name=name, reason=reason)
 
     def release():
@@ -1543,13 +1639,16 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
             thread.answer = None
 
     thread.edit, thread.look, waited, was_on = edit, looked, False, True
+    sent_by, own_wait = {}, None
     left = None  # a name with the person's own ⏱️ that cleaning left: /mark does not take it off while switched off
     # Each run uses a few kinds of events, so that these meet each other often enough to matter.
     kinds = pick.sample([("title",), ("name",), ("old name",), ("refuse", "fine"), ("lose", "fine"),
                          ("offline", "fine"), ("timeout", "fine"), ("lose, then offline", "fine"),
                          ("forbidden", "fine"), ("unreadable", "readable"), ("cut", "readable"), ("chatter",),
                          ("during",), ("mark",), ("mark", "watch"), ("reload",), ("new",), ("new", "resume"),
-                         ("compress", "adopt"), ("archive", "open"), ("hold", "release"), ("hold", "mark", "watch")], 4)
+                         ("compress", "adopt"), ("archive", "open"), ("hold", "release"), ("hold", "mark", "watch"), ("mark during",)], 4)
+    if pick.random() < 0.4:  # chats with the same words that share a thread, and a wait that changes hands
+        kinds = [("new", "mark", "watch"), ("mark during", "chatter"), ("forbidden", "fine", "fine")]
     # Without replies there is no status, and a wait emoji is all that a name of ours can have.
     replies = ["reply", "reply"] if pick.random() < 0.7 else ["mark", "watch"]
     events = [*replies, "later", "later", "off", "on", "pass", "pass", "pass", *(e for k in kinds for e in k)]
@@ -1568,7 +1667,9 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
                                  manual_wait=False, found_wait=False)
         elif event == "new":
             number += 1
-            talks.append(SimpleNamespace(tip=f"new{number}", words=f"Talk {number}.", marks=set()))
+            taken = {chats.store.sessions.get_title(t.tip) for t in talks}
+            words = talk.words if pick.random() < 0.7 and talk.words not in taken else f"Talk {number}."
+            talks.append(SimpleNamespace(tip=f"new{number}", words=words, marks=set()))
             now = len(talks) - 1
             whose[talks[now].words] = now
             chats.add(talks[now].tip, talks[now].words, source="discord")
@@ -1589,8 +1690,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
         elif event == "mark":
             mark = pick.choice(["top", "low", "wait", "clear"])
             waited = waited or mark == "wait"
-            asyncio.run(plugin.module.mark_session_title(mark, talk.tip, chats.records))
-            talk.marks = set() if mark == "clear" else talk.marks ^ {mark}
+            toggle(mark, talk)
         elif event == "watch":
             _watch(chats, "sms", pick.choice(["watching", "finished"]), session_id=talk.tip)
         elif event == "name":
@@ -1611,6 +1711,14 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
                 thread.name = next(given, thread.name)
 
             thread.reading = reading
+        elif event == "mark during":  # /mark while the worker reads
+            left_to_do = iter([talk])
+
+            def reading(left_to_do=left_to_do):
+                for chat in left_to_do:
+                    toggle("wait", chat)
+
+            waited, thread.reading = True, reading
         elif event == "chatter":
             thread.talk(pick.choice([1, 150, 1500]))
         elif event == "hold":
@@ -1618,24 +1726,27 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
         elif event == "release":
             release()
         elif event == "reload":
-            if chats.on:
-                chats.pass_(discord_chat.runner)
-            discord_chat.replace_worker()
+            with command:
+                if chats.on:
+                    chats.pass_(discord_chat.runner)
+                discord_chat.replace_worker()
         elif event == "later":
             chats.now += 3601
         elif event == "off":
             chats.on = False
-            chats.off(discord_chat.runner)
-            assert [chats.store.sessions.get_title(t.tip) for t in talks] == [title(t) for t in talks]
+            with command:
+                chats.off(discord_chat.runner)
+            assert kept() == []
         elif event == "on":
             chats.on = True
         else:
-            (chats.pass_ if chats.on else chats.off)(discord_chat.runner)
+            with command:
+                (chats.pass_ if chats.on else chats.off)(discord_chat.runner)
             if thread.answer is None and pick.random() < 0.7:  # Discord answers before the next event
                 for _, future in list(chats.worker._renames.values()):
                     future.exception(timeout=5)
         if not chats.on:
-            assert [chats.store.sessions.get_title(t.tip) for t in talks] == [title(t) for t in talks], event
+            assert kept() == [], event
             if "⏱️" in thread.name and chats.records.threads() == {}:
                 left = thread.name
     thread.trouble, thread.readable, thread.cut, thread.reading = None, True, None, lambda: None
@@ -1654,14 +1765,17 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
     for _ in range(4):
         chats.now += 3601
         discord_chat.settle(chats.off)
-    assert [chats.store.sessions.get_title(t.tip) for t in talks] == [title(t) for t in talks]
+    assert kept() == []
     if thread.ours:
         assert not any(status in thread.name for status in ("✋", "⏳", "👀", "✅"))
         assert "⏱️" not in thread.name or waited
         if thread.name != before:
-            assert ("⏱️" in thread.name) == ("⏱️" in before and "wait" in talks[whose[owner(before)]].marks)
+            sender = sent_by.get(before)
+            assert sender is None or ("⏱️" in thread.name) == ("⏱️" in before and "wait" in sender.marks)
         assert owner(thread.name) is not None
-        assert not copied or thread.name in (title(talks[now]), left)
+        shown = re.sub(r" #\d+$", "", thread.name)
+        assert not copied or shown == title(talks[now]) or thread.name in (left, before) or sent_by.get(
+            before) is not talks[now]
     else:
         assert thread.name == theirs
     assert all(record.idle for record in chats.records.all().values()) and chats.records.threads() == {}

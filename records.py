@@ -134,9 +134,10 @@ class Records:
         """Before *name* is sent. The earlier names stay: when this one does not arrive, one of them is shown."""
         self._change_thread(key, lambda names: {**names, name: sent})
 
-    def settle_thread(self, key: str, name: str = "", sent: Sent | None = None) -> None:
-        """The thread shows *name*, so no other name of ours is out there. No *name*: none is ours."""
-        self._change_thread(key, lambda names: {name: sent} if sent and name in names else {})
+    def settle_thread(self, key: str, name: str = "") -> None:
+        """The thread shows *name*, so no other name of ours is out there. Who sent it stays as noted, also when
+        another chat now has the same title. No *name*: none is ours."""
+        self._change_thread(key, lambda names: {name: names[name]} if name in names else {})
 
     def _change_thread(self, key: str, change: Callable[[dict[str, Sent]], dict[str, Sent]]) -> None:
         with self._lock:

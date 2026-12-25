@@ -457,7 +457,7 @@ class Worker:
             return 60.0
 
         async def shows(name: str) -> float:
-            await asyncio.to_thread(self.records.settle_thread, key, name, sent)
+            await asyncio.to_thread(self.records.settle_thread, key, "" if giving_back else name)
             return 0.0
 
         async def edit(name: str) -> float:
@@ -494,8 +494,10 @@ class Worker:
         # Reading back can take seconds in a long thread, and a person can even give it the same name meanwhile.
         if (await client.fetch_channel(int(thread_id))).name != thread.name or await _renamed_after(thread, last):
             return THREAD_RETRY_SECONDS
-        # Switched off or on again meanwhile: the next pass decides anew.
+        # Switched off or on again meanwhile, or /mark changed whose ⏱️ it is: the next pass decides anew.
         if self.stop.is_set() or giving_back == await asyncio.to_thread(lambda: self.enabled() and self.discord_names()):
+            return 5.0
+        if giving_back and title != await asyncio.to_thread(self.records.plain_name, key, thread.name):
             return 5.0
         try:
             return await edit(title)
