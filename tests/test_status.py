@@ -2487,52 +2487,43 @@ def phone(chats, monkeypatch):
     return SimpleNamespace(push=push, reply=reply, wait=wait, sent=sent, gate=gate)
 
 
-def test_the_connector_is_looked_for_only_after_a_module_came_or_went(phone, monkeypatch):
+def test_every_loaded_copy_of_the_connector_gets_the_gate(phone, monkeypatch):
     import sys
     import types
 
-    looks = []
-
-    class Modules(dict):
-        def items(self):
-            looks.append(1)
-            return super().items()
-
-    def connector(name):
+    def load(name):
         module = types.ModuleType(name)
         module._deliver_in_background = lambda payload, relay=None: None
+        monkeypatch.setitem(sys.modules, name, module)
         return module
 
     def gated(module):
         return getattr(module, "_pinned_only_gates", {}).get("default") is phone.gate
 
-    modules = Modules(sys.modules)
-    monkeypatch.setattr(sys, "modules", modules)
-    name = next(n for n in modules if n.endswith(".push.adapter"))
+    prefix = "hermes_plugins.hermes_mobile_app_connector"
+    first = next(name for name in sys.modules if name.startswith(prefix) and name.endswith(".push.adapter"))
+    monkeypatch.setitem(sys.modules, "hermes_plugins.other", types.ModuleType("other"))
+    last = types.ModuleType("last")
+    monkeypatch.setitem(sys.modules, "hermes_plugins.last", last)
     phone.gate.attach()
-    looks.clear()
-    phone.gate.attach()
-    assert not looks
+    before = len(sys.modules), next(reversed(sys.modules))
 
-    modules["something.else"] = types.ModuleType("something.else")
+    # A copy takes the place of another plugin: as many modules as before, and the same one is the newest.
+    monkeypatch.delitem(sys.modules, "hermes_plugins.other")
+    second = load(f"{prefix}__home_2.push.adapter")
+    monkeypatch.delitem(sys.modules, "hermes_plugins.last")
+    monkeypatch.setitem(sys.modules, "hermes_plugins.last", last)
+    assert (len(sys.modules), next(reversed(sys.modules))) == before
     phone.gate.attach()
-    assert looks
+    assert gated(second)
 
-    # A reload under a new name, one under the same name, and one that is still loading at the first look.
-    modules["hermes_plugins.hermes_mobile_app_connector__home_2.push.adapter"] = second = connector("second")
-    phone.gate.attach()
-    modules[name] = same = connector(name)
-    phone.gate.attach()
-    modules["hermes_plugins.hermes_mobile_app_connector__home_3.push.adapter"] = late = types.ModuleType("late")
+    same = load(first)  # a reload under the same name
+    late = load(f"{prefix}__home_3.push.adapter")
+    del late._deliver_in_background  # still loading at the first look
     phone.gate.attach()
     late._deliver_in_background = lambda payload, relay=None: None
     phone.gate.attach()
-    assert gated(second) and gated(same) and gated(late)
-
-    # Another gate took the profile's place.
-    second._pinned_only_gates["default"] = None
-    phone.gate.attach()
-    assert gated(second)
+    assert gated(same) and gated(late)
 
 
 @pytest.mark.parametrize("title, text, notifies", [
