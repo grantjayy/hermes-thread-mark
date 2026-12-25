@@ -704,23 +704,35 @@ def test_nothing_is_sent_for_a_chat_that_changes_during_the_last_checks(chats, c
     assert chats.asked == []
 
 
-@pytest.mark.parametrize("change", ["archived = 1", "hidden = 1", "title = NULL", "undo"])
-def test_nothing_is_sent_for_a_group_that_changes_while_the_groups_are_read(chats, change):
+@pytest.mark.parametrize("moment", ["groups", "reply"])
+@pytest.mark.parametrize("change", ["archived = 1", "hidden = 1", "title = NULL", "chat_id = '-200'", "undo"])
+def test_nothing_is_sent_for_a_group_that_changes_during_the_last_checks(chats, monkeypatch, moment, change):
     chats.sql("UPDATE sessions SET source = 'telegram', chat_type = 'group', chat_id = '-100' WHERE id = 'chat'")
     chats.reply("The show rate is 41%.")
-    armed = []
+    armed, last_reply = [], chats.worker._last_reply
 
-    def groups():
-        if armed:
+    def happens(at):
+        if armed and at == moment:
             chats.sql("UPDATE messages SET active = 0" if change == "undo" else
                       f"UPDATE sessions SET {change} WHERE id = 'chat'")
-        return frozenset({"-100"})
 
-    chats.worker.telegram_groups = groups
+    monkeypatch.setattr(chats.worker, "telegram_groups", lambda: happens("groups") or frozenset({"-100"}))
+    monkeypatch.setattr(chats.worker, "_last_reply", lambda *args: happens("reply") or last_reply(*args))
     chats.worker.redact = lambda text: armed.append(1) or text
     chats.pass_()
     assert armed
     assert chats.asked == []
+
+
+def test_a_group_taken_off_the_list_is_left_alone_at_once(chats):
+    chats.sql("UPDATE sessions SET source = 'telegram', chat_type = 'group', chat_id = '-100' WHERE id = 'chat'")
+    chats.reply("The show rate is 41%.")
+    listed = [frozenset({"-100"}), frozenset()]
+    chats.worker.telegram_groups = lambda: listed.pop(0) if listed else frozenset()
+    chats.pass_()
+    chats.pass_()
+    assert chats.asked == []
+    assert chats.store.sessions.get_title("chat") == "Contract review"
 
 
 def test_an_unpin_is_noted_also_when_the_pass_stops_for_a_newer_reply(chats, mark):
