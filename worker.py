@@ -73,15 +73,16 @@ class Chat:
     pinned: bool
     parent: str
     session_key: str
+    group: str = ""  # the Telegram group it is in, for the settings to allow
 
 
 class Worker:
-    def __init__(self, *, home: Path, root: Path, records: Records, enabled: Callable[[], bool],
+    def __init__(self, *, home: Path, root: Path, records: Records, enabled: Callable[[str], bool],
                  jev_key: Callable[[], str], redact: Callable[[str], str],
-                 telegram_groups: Callable[[], frozenset[str]], discord_names: Callable[[], bool] = lambda: True,
+                 discord_names: Callable[[], bool] = lambda: True,
                  ask: Callable[[str, str], dict[str, float]] = ask_jev, clock: Callable[[], float] = time.time) -> None:
         self.home, self.root, self.records = home, root, records
-        self.enabled, self.jev_key, self.redact, self.telegram_groups = enabled, jev_key, redact, telegram_groups
+        self.enabled, self.jev_key, self.redact = enabled, jev_key, redact
         self.discord_names, self.ask, self.clock = discord_names, ask, clock
         self.stop = threading.Event()
         # By conversation: the rename under way, the one that needs nothing more, and the one to try again later
@@ -103,7 +104,7 @@ class Worker:
                 if served is None:
                     continue
                 db = db or self._read_only(self.home / "state.db")
-                if not self.enabled():
+                if not self.enabled(""):
                     self.restore(db, served)
                     seen = None
                     continue
@@ -139,8 +140,9 @@ class Worker:
             return None
         return Served(runner, authority, authority_persistence(authority))
 
-    def _active(self) -> bool:
-        return not self.stop.is_set() and self.enabled()
+    def _active(self, group: str = "") -> bool:
+        """Switched on, also for the Telegram *group*, and still so after the time that the settings took."""
+        return self.enabled(group) and not self.stop.is_set()
 
     def sweep(self, db: sqlite3.Connection, served: Served, asked: frozenset[str] | None = None) -> None:
         asked = self._asked(served.authority) if asked is None else asked
@@ -186,20 +188,25 @@ class Worker:
             owner for owner, live in list(authority.sessions.items())
             if live.controls.waiting_kinds() or open_requests(live.event_stream, owner))
 
-    def _chat(self, db: sqlite3.Connection, chat_id: str, root: str, groups: frozenset[str] | None = None) -> Chat | None:
-        """The chat as it is now, or ``None`` once it is archived, hidden or not the person's own. *groups* are the
-        person's Telegram groups when they were just read."""
+    def _chat(self, db: sqlite3.Connection, chat_id: str, root: str) -> Chat | None:
+        """The chat as it is now, or ``None`` once it is archived, hidden or not a person's. Reads only the database."""
         row = db.execute("SELECT id, source, title, pinned, parent_session_id, session_key, chat_id,"
                          f" chat_type FROM sessions WHERE id = ? AND {_ELIGIBLE}", (chat_id,)).fetchone()
         if row is None:
             return None
-        # A Telegram group with other members is not the owner's chat.
-        if row["source"] == "telegram" and row["chat_type"] != "dm" and row["chat_id"] not in (
-                self.telegram_groups() if groups is None else groups):
-            return None
         return Chat(id=row["id"], root=root, source=row["source"], title=row["title"] or "", pinned=bool(row["pinned"]),
                     parent=row["parent_session_id"] or "",
-                    session_key=row["session_key"] or "")
+                    session_key=row["session_key"] or "",
+                    group=row["chat_id"] or "?" if row["source"] == "telegram" and row["chat_type"] != "dm" else "")
+
+    def _allowed(self, db: sqlite3.Connection, chat_id: str, root: str) -> Chat | None:
+        """The chat as it is now, when the settings allow it: a Telegram group with other members is not the owner's
+        chat. The settings can take time, so the chat is read again after them."""
+        chat = self._chat(db, chat_id, root)
+        if chat is None or not self._active(chat.group):
+            return None
+        now = self._chat(db, chat_id, root)
+        return now if now and now.group == chat.group else None
 
     def _outside_watches(self) -> set[str]:
         """Session ids and keys with a live hermes-watchers wait on a person outside."""
@@ -305,13 +312,11 @@ class Worker:
             key, text = self.jev_key(), self.redact(reply.text)
             # Both can take time, and so can the settings. Nothing leaves for a chat archived, untitled, moved, undone
             # or switched off meanwhile, so the last two checks look only at the database.
-            if not self._active():
+            allowed = self._allowed(db, chat.id, chat.root)
+            if allowed is None or self._last_reply(db, store, lineage) != reply:
                 return None
-            groups = self.telegram_groups()
-            if self._last_reply(db, store, lineage) != reply:
-                return None
-            now = self._chat(db, chat.id, chat.root, groups)
-            if now is None or not record.parts(now.title)[2]:
+            now = self._chat(db, chat.id, chat.root)
+            if now is None or now.group != allowed.group or not record.parts(now.title)[2]:
                 return None
             answers = self.ask(text, key)
         except Exception as exc:
@@ -329,7 +334,7 @@ class Worker:
         if lineage[-1] != chat_id:
             return  # a middle piece of a conversation that goes on under another id
         root = lineage[0]
-        chat = self._chat(db, chat_id, root)
+        chat = self._allowed(db, chat_id, root)
         if chat is None:
             return
         with self.records.writing:  # first of all, because this pass can stop early or fail
@@ -355,8 +360,8 @@ class Worker:
                record: Record, reply: Reply | None, asked: frozenset[str], outside: set[str]) -> None:
         root = lineage[0]
         # Asking Jev takes time: the chat can be archived, renamed or pinned meanwhile, and we can be switched off.
-        chat = self._chat(db, chat_id, root)
-        if chat is None or not self._active():
+        chat = self._allowed(db, chat_id, root)
+        if chat is None:
             return
         noticed = (self.records.notice(root, chat.title, chat.pinned) if chat.title else self.records.get(root)) or before
         if reply and record != before and self._last_reply(db, served.store, lineage) != reply:

@@ -33,11 +33,12 @@ class Chats:
         self.now, self.answers, self.asked, self.sent = NOW, dict(CALM), [], []
         self.store = _session_store(tmp_path, "chat", "Contract review")
         self.worker = self.worker_module.Worker(
-            home=self.home, root=self.home, records=self.records, enabled=lambda: self.on, jev_key=lambda: "key",
-            redact=lambda text: text, telegram_groups=lambda: frozenset({"-100"}), ask=self._ask,
+            home=self.home, root=self.home, records=self.records, enabled=self._enabled, jev_key=lambda: "key",
+            redact=lambda text: text, ask=self._ask,
             clock=lambda: self.now)
         self.reader = self.worker._read_only(self.home / "state.db")
         self.on, self.open, self.during_jev = True, {}, None
+        self.groups = {"-100"}
 
     def _ask(self, text, key):
         self.asked.append(text)
@@ -85,6 +86,9 @@ class Chats:
     def title(self, session_id="chat"):
         self.pass_()
         return self.store.sessions.get_title(session_id)
+
+    def _enabled(self, group):
+        return self.on and (not group or group in self.groups)
 
     def pinned(self, session_id="chat"):
         return bool(self.reader.execute("SELECT pinned FROM sessions WHERE id = ?", (session_id,)).fetchone()[0])
@@ -688,63 +692,70 @@ def test_an_unpin_on_an_untitled_chat_is_about_its_newest_reply(chats, never):
     assert chats.asked == []
 
 
-@pytest.mark.parametrize("change", ["archived = 1", "hidden = 1", "title = NULL"])
-def test_nothing_is_sent_for_a_chat_that_changes_during_the_last_checks(chats, change):
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("moment", ["settings", "reply"])
+@pytest.mark.parametrize("change", ["archived = 1", "hidden = 1", "title = NULL", "chat_id = '-200'", "undo", "stop"])
+def test_nothing_is_sent_for_a_chat_that_changes_during_the_last_checks(chats, monkeypatch, group, moment, change):
+    if group:
+        chats.sql("UPDATE sessions SET source = 'telegram', chat_type = 'group', chat_id = '-100' WHERE id = 'chat'")
+    elif change == "chat_id = '-200'":
+        change = "source = 'telegram', chat_type = 'group', chat_id = '-200'"
     chats.reply("The show rate is 41%.")
-    armed = []
-
-    def enabled():
-        if armed:
-            chats.sql(f"UPDATE sessions SET {change} WHERE id = 'chat'")
-        return True
-
-    chats.worker.enabled = enabled
-    chats.worker.redact = lambda text: armed.append(1) or text
-    chats.pass_()
-    assert chats.asked == []
-
-
-@pytest.mark.parametrize("moment", ["groups", "reply"])
-@pytest.mark.parametrize("change", ["archived = 1", "hidden = 1", "title = NULL", "chat_id = '-200'", "undo"])
-def test_nothing_is_sent_for_a_group_that_changes_during_the_last_checks(chats, monkeypatch, moment, change):
-    chats.sql("UPDATE sessions SET source = 'telegram', chat_type = 'group', chat_id = '-100' WHERE id = 'chat'")
-    chats.reply("The show rate is 41%.")
-    armed, last_reply = [], chats.worker._last_reply
+    armed, enabled, last_reply = [], chats.worker.enabled, chats.worker._last_reply
 
     def happens(at):
         if armed and at == moment:
-            chats.sql("UPDATE messages SET active = 0" if change == "undo" else
-                      f"UPDATE sessions SET {change} WHERE id = 'chat'")
+            if change == "stop":
+                chats.worker.stop.set()
+            else:
+                chats.sql("UPDATE messages SET active = 0" if change == "undo" else
+                          f"UPDATE sessions SET {change} WHERE id = 'chat'")
 
-    monkeypatch.setattr(chats.worker, "telegram_groups", lambda: happens("groups") or frozenset({"-100"}))
+    monkeypatch.setattr(chats.worker, "enabled", lambda *args: (enabled(*args), happens("settings"))[0])
     monkeypatch.setattr(chats.worker, "_last_reply", lambda *args: happens("reply") or last_reply(*args))
     chats.worker.redact = lambda text: armed.append(1) or text
     chats.pass_()
     assert armed
-    assert chats.asked == []
+    assert chats.asked == [] or (moment, change) == ("reply", "stop")  # the request is already on its way
 
 
-@pytest.mark.parametrize("moment", ["switch", "own request", "other request"])
+@pytest.mark.parametrize("moment", ["last checks", "own request", "other request"])
 def test_a_group_taken_off_the_list_is_left_alone_at_once(chats, moment):
     chats.add("group", "Family", source="telegram")
     chats.sql("UPDATE sessions SET chat_type = 'group', chat_id = '-100' WHERE id = 'group'")
-    listed, redacted = {"-100"}, []
-    chats.worker.telegram_groups = lambda: frozenset(listed)
     if moment == "other request":
         chats.reply("The show rate is 41%.")
         chats.reply("✅ Sent.", "group")
     else:
         chats.reply("The show rate is 41%.", "group")
-    if moment == "switch":
-        chats.worker.redact = lambda text: redacted.append(text) or text
-        chats.worker.enabled = lambda: not (redacted and listed.clear())
+    if moment == "last checks":
+        chats.worker.redact = lambda text: chats.groups.clear() or text
     else:
-        chats.during_jev = listed.clear
+        chats.during_jev = chats.groups.clear
     chats.pass_()
     chats.pass_()
-    assert not listed
-    assert len(chats.asked) == (moment != "switch")
+    assert not chats.groups
+    assert len(chats.asked) == (moment != "last checks")
     assert (chats.store.sessions.get_title("group"), chats.pinned("group")) == ("Family", False)
+
+
+@pytest.mark.parametrize("moment", ["own request", "settings after it"])
+def test_a_group_that_moves_after_its_request_is_left_alone(chats, moment):
+    chats.sql("UPDATE sessions SET source = 'telegram', chat_type = 'group', chat_id = '-100' WHERE id = 'chat'")
+    chats.reply("The show rate is 41%.")
+    enabled = chats.worker.enabled
+
+    def move():
+        chats.sql("UPDATE sessions SET chat_id = '-200' WHERE id = 'chat'")
+
+    if moment == "own request":
+        chats.during_jev = move
+    else:
+        chats.worker.enabled = lambda *args: (enabled(*args), chats.asked and move())[0]
+    chats.pass_()
+    chats.pass_()
+    assert len(chats.asked) == 1
+    assert (chats.store.sessions.get_title("chat"), chats.pinned()) == ("Contract review", False)
 
 
 def test_an_unpin_is_noted_also_when_the_pass_stops_for_a_newer_reply(chats, mark):
@@ -1495,8 +1506,8 @@ def discord_chat(chats, monkeypatch):
         old.stop.set()
         chats.records = type(chats.records)(chats.tmp_path / "data")
         chats.worker = chats.worker_module.Worker(
-            home=chats.home, root=chats.home, records=chats.records, enabled=lambda: chats.on, jev_key=lambda: "key",
-            redact=lambda text: text, telegram_groups=lambda: frozenset(), ask=chats._ask, clock=lambda: chats.now,
+            home=chats.home, root=chats.home, records=chats.records, enabled=chats._enabled, jev_key=lambda: "key",
+            redact=lambda text: text, ask=chats._ask, clock=lambda: chats.now,
             discord_names=old.discord_names)
         return old
 
@@ -2220,6 +2231,45 @@ def test_switched_on_it_runs_until_the_plugin_is_unloaded(plugin):  # noqa: F811
     discover_plugins(force=True)
     second.join(timeout=10)
     assert workers() == []
+
+
+@pytest.mark.parametrize("change", ["off", "unlisted"])
+def test_the_settings_are_read_as_they_are_at_one_moment(plugin, monkeypatch, change):  # noqa: F811
+    """They change right before each of the reads that one answer takes, through the settings file itself."""
+    import hermes_cli.config
+    import hermes_cli.plugins
+    import yaml
+
+    def write(on=True, groups=("-100",)):
+        entry = {"hermes-thread-mark": {"settings": {"session_status": on}}}
+        plugins = {"enabled": ["hermes-thread-mark"], "entries": entry}
+        (plugin.manager.owner_home / "config.yaml").write_text(
+            yaml.safe_dump({"plugins": plugins, "telegram": {"free_response_chats": list(groups)}}))
+
+    write()
+    hermes_cli.plugins.discover_plugins(force=True)
+    (thread,) = [t for t in threading.enumerate() if t.name == "session-status"]
+    worker, load, reads, change_at = thread._target.__self__, hermes_cli.config.load_config_readonly, count(1), None
+
+    def load_and_change():
+        if threading.current_thread() is not thread and next(reads) == change_at:
+            write(on=change != "off", groups=() if change == "unlisted" else ("-100",))
+        return load()
+
+    monkeypatch.setattr(hermes_cli.config, "load_config_readonly", load_and_change)
+    monkeypatch.setattr(hermes_cli.plugins, "load_config_readonly", load_and_change)
+    assert (worker.enabled(""), worker.enabled("-100"), worker.enabled("-200")) == (True, True, False)
+    reads = count(1)
+    worker.enabled("-100")
+    total = next(reads) - 1
+    assert total > 2
+    for change_at in range(1, total + 1):
+        write()
+        assert load()["telegram"]["free_response_chats"] == ["-100"]
+        reads = count(1)
+        assert not worker.enabled("-100"), change_at
+    worker.stop.set()
+    thread.join(timeout=10)
 
 
 def test_the_gateway_still_has_what_the_worker_reads():

@@ -146,8 +146,21 @@ def register(ctx) -> None:
         finally:
             reset_hermes_home_override(token)
 
-    def enabled() -> bool:
-        return in_home(lambda: ctx.get_config("session_status", False)) is True
+    def configs() -> tuple[dict, dict]:
+        from hermes_cli.config import load_config_readonly
+
+        return in_home(load_config_readonly, root), in_home(load_config_readonly)
+
+    def enabled(group: str = "") -> bool:
+        """Switched on, and *group*, a Telegram group, is one of the person's own. Both answers are of one moment:
+        Hermes hands out the same settings until they change, and then this asks again."""
+        for _ in range(5):
+            before = configs()
+            listed = (before[0].get("telegram") or {}).get("free_response_chats") or () if group else ()
+            on = in_home(lambda: ctx.get_config("session_status", False)) is True
+            if all(new is old for new, old in zip(configs(), before)):
+                return on and (not group or group in {str(chat) for chat in listed})
+        return False  # they keep changing, so this waits for the next pass
 
     data = Path(ctx.state.data_dir)
     # Off and never on: no file, no thread.
@@ -164,14 +177,8 @@ def register(ctx) -> None:
     if records is None:
         return
 
-    def telegram_groups() -> frozenset[str]:
-        from hermes_cli.config import load_config_readonly
-
-        telegram = in_home(load_config_readonly, root).get("telegram") or {}
-        return frozenset(str(chat) for chat in telegram.get("free_response_chats") or ())
-
     worker = Worker(home=home, root=root, records=records, enabled=enabled, jev_key=lambda: _jev_key(home),
-                    redact=lambda text: ctx.redact_text(text, force=True), telegram_groups=telegram_groups,
+                    redact=lambda text: ctx.redact_text(text, force=True),
                     discord_names=lambda: in_home(lambda: ctx.get_config("session_status_discord", True)) is True)
     ctx.on_unload(worker.stop.set)
     threading.Thread(target=worker.run, name="session-status", daemon=True).start()
