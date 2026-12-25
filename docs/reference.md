@@ -34,7 +34,7 @@ One daemon thread per profile (`worker.py`) runs only in the gateway process tha
 
 A Telegram topic keeps its last status while the agent works, because a tool that copies titles to topics would post a line for each rename.
 
-The worker reads these internals, covered by `tests/test_status.py`: the `sessions`, `messages`, `session_admissions` and `gateway_routing` tables, the session store's holder and lineage pin write, the gateway's session authorities with their live prompts, and the Discord adapter's client and `_semantic_thread_renames`.
+The worker reads these internals, covered by `tests/test_status.py`: the `sessions`, `messages`, `session_admissions` and `gateway_routing` tables, the session store's holder and lineage pin write, the gateway's session authorities with their live prompts, and the Discord adapter's client and `_semantic_thread_renames`. With `push_pinned_only`, `notify.py` also wraps `_deliver_in_background` in `push/adapter.py` of `hermes-mobile-app-connector` (checked with 2.0.4) and reads the payload's `kind`, `body` and, under `hermes`, `session_id`, `turn_id`, `platform` and `profile`. The hook `post_llm_call` tells the turn's whole reply and, in `conversation_history`, when its last part was stored. The worker knows a reply by that time too, so a notification gets the verdict on its own reply, also when Hermes masks numbers in the stored text. If that function is gone, every notification is sent as before. The same holds in the moment of a plugin reload when the connector is loaded again and this plugin is not yet.
 
 ## Run the tests
 

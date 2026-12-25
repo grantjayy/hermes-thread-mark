@@ -17,7 +17,7 @@ import yaml
 os.environ.setdefault("HERMES_DISABLE_LAZY_INSTALLS", "1")
 
 PACKAGE = Path(__file__).resolve().parents[1]
-FILES = ("__init__.py", "judge.py", "records.py", "titles.py", "worker.py", "plugin.yaml", "requirements.txt", "README.md")
+FILES = ("__init__.py", "judge.py", "notify.py", "records.py", "titles.py", "worker.py", "plugin.yaml", "requirements.txt", "README.md")
 
 
 @pytest.fixture

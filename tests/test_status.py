@@ -2443,3 +2443,267 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
     prefix = "".join(emoji[m] for m in ("top", "low", "wait") if m in marks)
     assert (chats.store.sessions.get_title(tip) or "").replace(" ", "") == f"{prefix}{words}".replace(" ", "")
     assert chats.pinned(tip) == theirs
+
+
+@pytest.fixture
+def phone(chats, monkeypatch):
+    """The connector's module as Hermes loads it, and a send through it as at the end of a turn."""
+    import sys
+    import types
+
+    notify = importlib.import_module(chats.worker_module.__name__.replace(".worker", ".notify"))
+    module = types.ModuleType("hermes_plugins.hermes_mobile_app_connector__home_1.push.adapter")
+    sent = []
+    module._deliver_in_background = lambda payload, relay=None: sent.append(payload["body"])
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(notify, "FIND_SECONDS", 0.5)
+    monkeypatch.setattr(notify, "LOOK_SECONDS", 0.05)
+    gate = chats.worker.push = notify.PinnedOnly("default", lambda: True, chats.worker._sender, wait=20)
+    chats.worker._store = chats.store
+    gate.attach()
+    gate.attach()
+
+    def push(body, kind="reply", session_id="chat", profile="default", **origin):
+        module._deliver_in_background(
+            {"kind": kind, "body": body[:1500], "hermes": {"session_id": session_id, "profile": profile, **origin}})
+
+    def reply(text, session_id="chat", held=False, stored=None, **origin):
+        """A whole turn. A *held* reply is hidden until the turn is over, like each answer to a background result. What
+        is *stored* can differ."""
+        turn = f"turn-{chats.now}"
+        row = chats.reply(stored or text, session_id, **({"display_kind": "hidden"} if held else {}))
+        gate.turn_replied(turn, text, [{"role": "user", "content": "Go on.", "timestamp": chats.now - 0.5},
+                                       {"role": "assistant", "content": stored or text, "timestamp": chats.now}])
+        push(text, session_id=session_id, turn_id=turn, **origin)
+        return row
+
+    def wait():
+        for thread in threading.enumerate():
+            if thread.name == "pinned-push":
+                thread.join(30)
+                assert not thread.is_alive()  # quiet, and not just still waiting
+        return sent
+
+    return SimpleNamespace(push=push, reply=reply, wait=wait, sent=sent, gate=gate)
+
+
+@pytest.mark.parametrize("title, text, notifies", [
+    ("Contract review", "Approved?", True),
+    ("Contract review", "✅ Sent.", True),
+    ("Contract review", "⏳ Nothing needs you.", False),
+    ("🐌 Contract review", "Approved?", False),
+    ("⏱️ Contract review", "✅ Sent.", False),
+    ("⏱️ Contract review", "Approved?", True),
+])
+@pytest.mark.parametrize("own_pin", [True, False])
+def test_only_a_reply_that_earns_a_pin_notifies(chats, phone, mark, title, text, notifies, own_pin):
+    chats.pass_()
+    if title.startswith("⏱️"):
+        mark("wait")
+    else:
+        chats.store.sessions.set_title("chat", title)
+    chats.store.sessions.set_pinned("chat", own_pin)
+    phone.reply(text)
+    chats.pass_()
+    assert phone.wait() == ([text] if notifies else [])
+
+
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("before, text", [
+    ("Approved? Not yet.\n**Waiting on**: the build.", "Approved?"),
+    ("✅ Sent.", "✅ Sent."),
+    ("Built. " * 300 + "\n**Waiting on**: the release.", "Built. " * 300 + "\n✋ Approve the release?"),
+])
+def test_a_reply_is_not_judged_by_an_earlier_one(chats, phone, before, text, held):
+    if before == text:
+        chats.worker._outside_watches = lambda: {"chat"}
+    chats.reply(before)
+    chats.pass_()
+    chats.worker._outside_watches = set
+    row = phone.reply(text, held=held)
+    if held:
+        chats.pass_()
+        time.sleep(0.3)
+        assert phone.sent == ([] if before == text else [text[:1500]])  # ✋ speaks for itself, ✅ can have a ⏱️
+        chats.sql("UPDATE messages SET display_kind = NULL WHERE id = ?", row)
+    chats.pass_()
+    assert phone.wait() == [text[:1500]]
+
+
+@pytest.mark.parametrize("answers, notifies", [({**CALM, "waiting": 1.0}, False), ({**CALM, "asks": 1.0}, True)])
+@pytest.mark.parametrize("text, stored", [
+    ("I texted +1 512 555 0100 about it.", "I texted [PHONE] about it."),
+    ("The first part, which was cut off. And the rest.", "And the rest."),
+])
+def test_a_reply_that_is_stored_differently_has_the_same_verdict(chats, phone, answers, notifies, text, stored):
+    chats.answers = answers
+    phone.reply(text, stored=stored)
+    chats.pass_()
+    assert phone.wait() == ([text] if notifies else [])
+
+
+def test_a_question_in_the_first_part_of_a_reply_notifies(chats, phone):
+    text = "**✋ Call the insurer** before 10 PM.\n\nThe build runs."
+    chats.answers = {**CALM, "waiting": 1.0}
+    phone.reply(text, stored="The build runs.")
+    chats.pass_()
+    assert phone.wait() == [text]
+
+
+def test_a_turn_without_a_reply_of_its_own_is_not_judged_by_an_earlier_one(chats, phone):
+    chats.worker._outside_watches = lambda: {"chat"}
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    phone.gate.turn_replied("turn", "It stopped.", [{"role": "assistant", "content": "✅ Sent.", "timestamp": chats.now},
+                                                    {"role": "user", "content": "Go on.", "timestamp": chats.now + 1}])
+    phone.push("It stopped.", turn_id="turn")
+    assert phone.wait() == ["It stopped."]
+
+
+@pytest.mark.parametrize("text, notifies", [
+    ("Built. " * 211 + "\n**Waiting on**: CI to finish.\n\n✋ Approve the rollback?", True),
+    ("⏳ " + "Built. " * 300, False),
+    ("Built.\n**Waiting on**: CI to finish.", False),
+])
+def test_a_turn_that_ended_during_a_reload_is_judged_by_what_is_certain(chats, phone, text, notifies):
+    phone.push(text, turn_id="unseen")
+    assert phone.wait() == ([text[:1500]] if notifies else [])
+
+
+def test_a_closing_silence_marker_does_not_hide_that_a_reply_waits(chats, phone):
+    phone.gate.wait = 1.5
+    phone.reply("The first round passed.\n**Waiting on**: the build.\n\nNO_REPLY")
+    assert phone.wait() == []
+
+
+def test_a_held_reply_that_waits_stays_quiet(chats, phone):
+    chats.answers = {**CALM, "waiting": 1.0}
+    row = phone.reply("I am still waiting for the build.", held=True)
+    chats.pass_()
+    time.sleep(0.7)
+    assert phone.sent == []
+    chats.sql("UPDATE messages SET display_kind = NULL WHERE id = ?", row)
+    chats.pass_()
+    assert phone.wait() == []
+
+
+def test_a_question_behind_the_end_of_the_preview_notifies(chats, phone):
+    text = "x" * 1470 + "\n**Waiting on**: the vendor's price.\n\n✋ Should we proceed?"
+    phone.reply(text)
+    chats.pass_()
+    assert phone.wait() == [text[:1500]]
+
+
+@pytest.mark.parametrize("text, notifies", [("✋ Pick a time.", True), ("The build is running.", False)])
+def test_a_reply_is_judged_by_itself(chats, phone, text, notifies):
+    """Neither its own turn that still closes, nor the next turn or an open prompt, changes what it earns."""
+    chats.answers = {**CALM, "waiting": 1.0}
+    chats.turn("started")
+    chats.open = {"chat": ["approval"]}
+    phone.reply(text)
+    chats.pass_()
+    assert phone.wait() == ([text] if notifies else [])
+
+
+def test_a_reply_without_a_verdict_notifies_unless_it_waits(chats, phone):
+    phone.gate.wait = 1.5
+    chats.answers = RuntimeError("down")
+    phone.reply("The show rate is 41%.")
+    chats.pass_()
+    phone.wait()
+    phone.reply("No pass sees this one.")
+    phone.wait()
+    phone.reply("⏳ Nor this one.")
+    phone.push("This one is not stored.", turn_id="other")
+    phone.push("⏳ Nor is this one.", turn_id="other")
+    phone.push("⏳ A reply of another profile.", profile="odeon")
+    assert sorted(phone.wait()) == ["No pass sees this one.", "The show rate is 41%.", "This one is not stored.",
+                                    "⏳ A reply of another profile."]
+
+
+def test_a_finished_reply_during_an_outside_watch_stays_quiet_when_jev_is_down(chats, phone):
+    chats.worker._outside_watches = lambda: {"chat"}
+    chats.answers = RuntimeError("down")
+    phone.reply("✅ Sent to the vendor.")
+    chats.pass_()
+    assert phone.wait() == []
+
+
+def test_a_failed_lookup_keeps_a_waiting_reply_quiet(chats, phone, monkeypatch):
+    def fail(session_id, kind):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(phone.gate, "look", fail)
+    phone.reply("⏳ Doing it.")
+    phone.reply("Approved?")
+    assert phone.wait() == ["Approved?"]
+
+
+@pytest.mark.parametrize("title, notifies", [("Contract review", True), ("🐌 Contract review", False)])
+@pytest.mark.parametrize("compressed", [True, False])
+def test_a_prompt_notifies_unless_the_chat_is_low(chats, phone, title, notifies, compressed):
+    chats.store.sessions.set_title("chat", title)
+    if compressed:
+        _compress(chats)
+        chats.sql("UPDATE sessions SET title = NULL WHERE id = 'chat'")
+        chats.sql("UPDATE sessions SET title = ? WHERE id = 'tip'", title)
+    phone.push("Run it?", kind="approval")
+    assert phone.wait() == (["Run it?"] if notifies else [])
+
+
+def test_an_indented_waiting_reply_stays_quiet(chats, phone):
+    phone.reply("{\n" + "        \"a\": 1,\n" * 200 + "}\n**Waiting on**: the build.")
+    chats.pass_()
+    assert phone.wait() == []
+
+
+@pytest.mark.parametrize("old_low", [True, False])
+def test_a_prompt_that_names_the_chat_before_a_reset_follows_the_new_one(chats, phone, monkeypatch, old_low):
+    chats.store.sessions.set_title("chat", "🐌 Before" if old_low else "Before")
+    chats.add("new", "Contract review" if old_low else "🐌 Contract review")
+    monkeypatch.setattr(type(chats.store.bindings), "receipt", lambda self, session_id: SimpleNamespace(
+        current_target="new"))
+    phone.push("Run it?", kind="approval")
+    assert phone.wait() == (["Run it?"] if old_low else [])
+
+
+@pytest.mark.parametrize("platform", ["cron", "webhook", "msgraph_webhook"])
+def test_automations_notify(chats, phone, platform):
+    chats.sql("UPDATE sessions SET source = ?, created_source = ? WHERE id = 'chat'", platform, platform)
+    phone.reply("⏳ Report.", platform=platform)
+    phone.push("Run it?", kind="approval")
+    phone.push("Daily report", kind="delivery")
+    assert sorted(phone.wait()) == ["Daily report", "Run it?", "⏳ Report."]
+
+
+@pytest.mark.parametrize("columns", ["source = 'desktop'", "source = 'local', created_source = 'cron'"])
+def test_a_chat_that_a_person_goes_on_with_is_no_automation(chats, phone, columns):
+    chats.sql(f"UPDATE sessions SET {columns} WHERE id = 'chat'")
+    phone.reply("⏳ Working on your follow-up.", platform="desktop")
+    phone.reply("Approved?", platform="desktop")
+    assert phone.wait() == ["Approved?"]
+
+
+@pytest.mark.parametrize("made_by", ["subagent", "kanban"])
+def test_helper_agents_do_not_notify(chats, phone, made_by):
+    chats.sql("UPDATE sessions SET created_source = ? WHERE id = 'chat'", made_by)
+    phone.reply("Approved?")
+    assert phone.wait() == []
+
+
+@pytest.mark.parametrize("compressed", [True, False])
+def test_a_scheduled_report_in_the_bot_chat_notifies(chats, phone, compressed):
+    chats.sql("UPDATE sessions SET title = 'Bot Chat', hidden = 1 WHERE id = 'chat'")
+    if compressed:
+        _compress(chats)
+        chats.sql("UPDATE sessions SET title = NULL WHERE id = 'tip'")
+        chats.sql("UPDATE sessions SET title = 'Bot Chat' WHERE id = 'chat'")
+    phone.reply("⏳ Build running.", "tip" if compressed else "chat")
+    assert phone.wait() == ["⏳ Build running."]
+
+
+def test_an_unloaded_gate_lets_everything_through(chats, phone):
+    phone.reply("This waits while the plugin unloads.")
+    phone.gate.close()
+    phone.push("⏳ After.")
+    assert sorted(phone.wait()) == ["This waits while the plugin unloads.", "⏳ After."]

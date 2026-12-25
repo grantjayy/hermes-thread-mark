@@ -185,8 +185,20 @@ def register(ctx) -> None:
 
     worker = Worker(home=home, root=root, records=records, enabled=enabled, jev_key=lambda: _jev_key(home),
                     redact=lambda text: ctx.redact_text(text, force=True),
-                    discord_names=lambda: in_home(lambda: ctx.get_config("session_status_discord", True)) is True)
+                    discord_names=lambda: in_home(lambda: ctx.get_config("session_status_discord", True)) is True,
+                    pinned_push=lambda: in_home(lambda: ctx.get_config("push_pinned_only", False)) is True)
     ctx.on_unload(worker.stop.set)
+    ctx.on_unload(worker.push.close)
+    # The connector can load or reload at any time; both hooks come before its next notification.
+    worker.push.attach()
+
+    def turn_replied(turn_id: str = "", assistant_response: object = "", conversation_history: object = (),
+                     **_: object) -> None:
+        worker.push.attach()
+        worker.push.turn_replied(turn_id, str(assistant_response or ""), list(conversation_history or ()))
+
+    ctx.register_hook("pre_api_request", lambda **_: worker.push.attach())
+    ctx.register_hook("post_llm_call", turn_replied)
     threading.Thread(target=worker.run, name="session-status", daemon=True).start()
 
 
