@@ -121,7 +121,7 @@ def test_a_chat_moves_through_its_states(chats):
     ("**✋ Call the insurer** before 10 PM.", CALM, "✋"),
     ("Operation interrupted: waiting for model response (4.2s elapsed).", CALM, "⚠️"),
     ("Which one do you want?", {**CALM, "asks": 0.8}, "✋"),
-    ("I would pick the first.", {**CALM, "asks": 0.79}, "👀"),
+    ("I would pick the first.", {**CALM, "asks": 0.79}, "✅"),
     ("The build runs now.", {**CALM, "waiting": 0.5}, "⏳"),
 ])
 def test_status_of_a_reply(chats, reply, answers, status):
@@ -130,19 +130,27 @@ def test_status_of_a_reply(chats, reply, answers, status):
     assert chats.title() == f"{status} Contract review"
 
 
-def test_an_answer_stays_pinned_until_opened_or_a_day_old(chats):
+def test_an_answer_is_done_and_not_pinned(chats):
     chats.reply("The show rate is 41%.")
-    assert chats.title() == "👀 Contract review"
-    assert chats.pinned()
-    chats.sql("UPDATE sessions SET last_read_at = ? WHERE id = 'chat'", chats.now + 1)
-    assert chats.title() == "👀 Contract review"
+    assert chats.title() == "✅ Contract review"
     assert not chats.pinned()
-    chats.reply("And 43% last week.")
+
+
+@pytest.mark.parametrize("theirs", [True, False])
+@pytest.mark.parametrize("end", ["on", "off"])
+def test_an_eyes_status_of_an_earlier_version_becomes_done(chats, theirs, end):
+    chats.reply("The show rate is 41%.")
     chats.pass_()
-    assert chats.pinned()
-    chats.now += 86400
-    chats.pass_()
-    assert not chats.pinned()
+    old = chats.worker_module.Written("👀 Contract review", "👀 Contract review", "👀", "Contract review")
+    chats.records.change("chat", written=old, pinned=not theirs)
+    chats.sql("UPDATE sessions SET title = '👀 Contract review', pinned = 1 WHERE id = 'chat'")
+    if end == "on":
+        assert chats.title() == "✅ Contract review"
+    else:
+        chats.off()
+        assert chats.store.sessions.get_title("chat") == "Contract review"
+    assert chats.pinned() is theirs
+    assert len(chats.asked) == 1  # Jev is not asked again
 
 
 def test_the_persons_own_pins_are_theirs(chats):
@@ -444,10 +452,10 @@ def test_a_reply_with_a_clear_status_and_no_wait_is_not_sent_to_jev(chats):
     assert chats.asked == []
 
 
-def test_jev_down_shows_an_answer_to_read_and_asks_again_later(chats):
+def test_jev_down_shows_no_status_and_asks_again_later(chats):
     chats.answers = RuntimeError("down")
     chats.reply("Which one do you want?")
-    assert chats.title() == "👀 Contract review"
+    assert chats.title() == "Contract review"
     chats.pass_()
     assert len(chats.asked) == 1
     chats.now += 60
@@ -775,7 +783,7 @@ def test_a_long_title_reaches_discord_whole(chats, discord_chat):
 
 
 def test_the_longest_title_is_only_cut_when_discord_refuses_it(chats, discord_chat):
-    title = "👀 " + "x" * 93 + " 2026"
+    title = "✅ x🍕" + "x" * 91 + " 2026"  # 100 characters, and one more as Discord may count them
     chats.store.sessions.set_title("thread", title[2:])
     chats.reply("The show rate is 41%.", "thread")
     discord_chat.settle()
@@ -1380,7 +1388,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
         discord_chat.settle(chats.off)
     assert [chats.store.sessions.get_title(t.tip) for t in talks] == [title(t) for t in talks]
     if thread.ours:
-        assert not any(status in thread.name for status in ("✋", "⏳", "👀", "✅"))
+        assert not any(status in thread.name for status in ("✋", "⏳", "✅"))
         assert owner(thread.name) is not None
     else:
         assert thread.name == theirs
@@ -1532,7 +1540,7 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             chats.pass_()
             title, (_, _, base) = chats.store.sessions.get_title(tip), split()
             assert base == words, (event, title)
-            assert sum(title.count(s) for s in ("✋", "⏳", "👀", "✅", "⚠️")) <= 1, title
+            assert sum(title.count(s) for s in ("✋", "⏳", "✅", "⚠️")) <= 1, title
             before = chats.records.all()
             chats.pass_()
             assert (chats.store.sessions.get_title(tip), chats.records.all()) == (title, before)

@@ -10,7 +10,7 @@ MARKS: dict[str, str] = {"top": "🔺", "low": "🐌", "wait": "⏱️", "repeat
 # A bare "⏱" (no variation selector) is accepted when reading an existing title.
 _VARIANTS: dict[str, str] = {**{emoji: key for key, emoji in MARKS.items()}, "⏱": "wait"}
 
-NEEDS_YOU, WAITING, TO_READ, DONE, STOPPED = "✋", "⏳", "👀", "✅", "⚠️"
+NEEDS_YOU, WAITING, DONE, STOPPED = "✋", "⏳", "✅", "⚠️"
 
 
 def split_title(title: str, ours: Collection[str] = ()) -> tuple[list[str], str, str]:

@@ -20,7 +20,7 @@ One daemon thread per profile (`worker.py`) runs only in the gateway process tha
 - **Working and stopped** come from `session_admissions` of the conversation's first session, because compression moves the transcript and not the queue. Only messages from a person count. A message that Stop holds is not work.
 - **Open prompts** are read from the running gateway on every pass, so a reload keeps them.
 - **The reply** is the newest one the person can see: hidden drafts, undone turns, silent wakes and the partial text of a stopped turn are never read. Fixed rules (`judge.marked_status`) decide first, then TypeSafe Jev. The model version and thresholds are pinned together in `judge.py`; check them against real replies before you change either.
-- **Jev failures** show 👀 for an unmarked reply and retry with growing delays. After each answer the worker reads the chat again, so an archive, a rename, a pin or a switch-off in between wins.
+- **Jev failures** show no status for an unmarked reply and retry with growing delays. After each answer the worker reads the chat again, so an archive, a rename, a pin or a switch-off in between wins.
 - **Outside waits** are a live `hermes-watchers` watch on Slack, Gmail or SMS, or Jev's answer about the last reply.
 - **What is a reply** follows Hermes's own display rules (`read_display_message` and the compaction projection).
 - **Titles** are written with one compare-and-swap on the exact title that was read. Provenance is kept, so an automatic title can still improve. A title without room for the status stays as the person wrote it. A renamed title that still starts with the status the plugin wrote counts as an edit of the words behind it, because the apps open a rename with the whole title.

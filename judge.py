@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from .titles import DONE, NEEDS_YOU, STOPPED, TO_READ, WAITING
+from .titles import DONE, NEEDS_YOU, STOPPED, WAITING
 
 URL = "https://api.typesafe.ai/v1/systemone"
 # A pinned version: the thresholds below were checked on it with 300 real replies.
@@ -117,8 +117,9 @@ def ask_jev(reply: str, key: str) -> dict[str, float]:
 
 
 def verdict(marked: str, answers: dict[str, float] | None) -> Verdict:
-    """*answers* is ``None`` when Jev could not be asked: an unmarked reply is then one to read."""
+    """*answers* is ``None`` when Jev could not be asked: an unmarked reply then has no status,
+    because ✅ could hide a question."""
     if answers is None:
-        return Verdict(marked or TO_READ, False)
-    judged = (NEEDS_YOU if answers["asks"] >= ASKS_MIN else WAITING if answers["waiting"] >= WAITING_MIN else TO_READ)
+        return Verdict(marked, False)
+    judged = (NEEDS_YOU if answers["asks"] >= ASKS_MIN else WAITING if answers["waiting"] >= WAITING_MIN else DONE)
     return Verdict(marked or judged, answers["outside"] >= OUTSIDE_MIN)

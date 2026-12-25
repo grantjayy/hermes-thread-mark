@@ -23,14 +23,13 @@ from typing import Any, NamedTuple
 
 from .judge import ask_jev, marked_status, needs_jev, verdict
 from .records import Record, Records, Written
-from .titles import DONE, NEEDS_YOU, STOPPED, TO_READ, WAITING, compose_title, split_title
+from .titles import DONE, NEEDS_YOU, STOPPED, WAITING, compose_title, split_title
 
 logger = logging.getLogger(__name__)
 
 TICK_SECONDS = 2.0
 # Time alone changes some states (a pin that expires), so an unchanged store is still read this often.
 IDLE_PASS_SECONDS = 30.0
-READ_PIN_SECONDS = 86400
 # A question nobody answered for this long is history, not something that needs the person now.
 OLD_SECONDS = 90 * 86400
 RETRY_SECONDS = 60.0
@@ -71,7 +70,6 @@ class Chat:
     source: str
     title: str
     pinned: bool
-    read_at: float
     parent: str
     session_key: str
 
@@ -173,7 +171,7 @@ class Worker:
 
     def _chat(self, db: sqlite3.Connection, chat_id: str, root: str) -> Chat | None:
         """The chat as it is now, or ``None`` once it is archived, hidden or not the person's own."""
-        row = db.execute("SELECT id, source, title, pinned, last_read_at, parent_session_id, session_key, chat_id,"
+        row = db.execute("SELECT id, source, title, pinned, parent_session_id, session_key, chat_id,"
                          f" chat_type FROM sessions WHERE id = ? AND {_ELIGIBLE}", (chat_id,)).fetchone()
         if row is None:
             return None
@@ -181,7 +179,7 @@ class Worker:
         if row["source"] == "telegram" and row["chat_type"] != "dm" and row["chat_id"] not in self.telegram_groups():
             return None
         return Chat(id=row["id"], root=root, source=row["source"], title=row["title"] or "", pinned=bool(row["pinned"]),
-                    read_at=row["last_read_at"] or 0.0, parent=row["parent_session_id"] or "",
+                    parent=row["parent_session_id"] or "",
                     session_key=row["session_key"] or "")
 
     def _outside_watches(self) -> set[str]:
@@ -327,10 +325,8 @@ class Worker:
         shown = record.written.status if busy and chat.source == "telegram" else status
         if chat.title:
             chat = self._title(served.store, chat, record, shown)
-        age = self.clock() - record.reply_at
-        self._pin(served.store, chat, record, waits or bool(chat.title) and (
-            status == NEEDS_YOU and age < OLD_SECONDS
-            or status == TO_READ and age < READ_PIN_SECONDS and chat.read_at <= record.reply_at))
+        recent = self.clock() - record.reply_at < OLD_SECONDS
+        self._pin(served.store, chat, record, waits or bool(chat.title) and status == NEEDS_YOU and recent)
         if chat.source == "discord" and chat.title and not busy:
             on = self.discord_names()
             self._sync_thread(served, chat, chat.title if on else _plain(self.records.get(root), chat.title),
@@ -519,7 +515,7 @@ class Worker:
             if row is None:
                 self.records.drop(root)
                 continue
-            chat = Chat(chat_id, root, row["source"], row["title"] or "", bool(row["pinned"]), 0.0, "",
+            chat = Chat(chat_id, root, row["source"], row["title"] or "", bool(row["pinned"]), "",
                         row["session_key"] or "")
             title = chat.title
             if title and (record.written.title or record.trying.title):
@@ -540,7 +536,7 @@ class Worker:
 def _without_status(name: str, title: str) -> str:
     """The thread's name without what this plugin added. It keeps its own words, whichever chat they came from: after
     /new or a rename the *title* of the chat at hand can be another one. With the same words the title is the name."""
-    marks, status, words = split_title(name, (NEEDS_YOU, WAITING, TO_READ, DONE, STOPPED))
+    marks, status, words = split_title(name, (NEEDS_YOU, WAITING, DONE, STOPPED))
     if not status and "wait" not in marks:
         return name
     titled = split_title(title)[2]
