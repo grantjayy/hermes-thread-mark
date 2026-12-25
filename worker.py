@@ -17,12 +17,13 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from .judge import ask_jev, marked_status, needs_jev, verdict
+from .notify import AUTOMATIONS, PinnedOnly, Sender
 from .records import Record, Records, Written
 from .titles import DONE, NEEDS_YOU, STATUSES, STOPPED, WAITING, compose_title, split_title
 
@@ -80,11 +81,15 @@ class Worker:
     def __init__(self, *, home: Path, root: Path, records: Records, enabled: Callable[[str], bool],
                  jev_key: Callable[[], str], redact: Callable[[str], str],
                  discord_names: Callable[[], bool] = lambda: True,
-                 ask: Callable[[str, str], dict[str, float]] = ask_jev, clock: Callable[[], float] = time.time) -> None:
+                 ask: Callable[[str, str], dict[str, float]] = ask_jev, clock: Callable[[], float] = time.time,
+                 pinned_push: Callable[[], bool] = lambda: False) -> None:
         self.home, self.root, self.records = home, root, records
         self.enabled, self.jev_key, self.redact = enabled, jev_key, redact
         self.discord_names, self.ask, self.clock = discord_names, ask, clock
         self.stop = threading.Event()
+        profile = home.name if home.parent.name == "profiles" else "default"
+        self.push = PinnedOnly(profile, lambda: self._active() and pinned_push(), self._sender)
+        self._store: Any = None  # as of the last pass
         # By conversation: the rename under way, the one that needs nothing more, and the one to try again later
         # with its failures in a row. A target is (title, switched off).
         self._renames: dict[str, tuple[tuple[str, bool], Future[float]]] = {}
@@ -100,6 +105,7 @@ class Worker:
         db, seen, passed_at = None, None, 0.0
         while not self.stop.wait(TICK_SECONDS):
             try:
+                self.push.attach()
                 served = self._served()
                 if served is None:
                     continue
@@ -145,6 +151,7 @@ class Worker:
         return self.enabled(group) and not self.stop.is_set()
 
     def sweep(self, db: sqlite3.Connection, served: Served, asked: frozenset[str] | None = None) -> None:
+        self._store = served.store
         asked = self._asked(served.authority) if asked is None else asked
         self._notice_all(db, served.store)
         self._unpin_archived(db, served.store)
@@ -178,6 +185,32 @@ class Worker:
                     self.records.notice(root, rows[-1]["title"] or "", bool(rows[-1]["pinned"]))
 
     # Reading
+
+    def _sender(self, session_id: str, kind: str) -> Sender | None:
+        """The chat behind a phone notification, by any of its sessions; ``None`` while nobody can tell."""
+        from gateway.session_local_migration import canonical_bot_chat
+        from persistence.core.errors import AuthorityRefusal
+
+        served = None if self._store else self._served()
+        store = self._store or served and served.store
+        if store is None:
+            return None
+        if kind != "reply":  # a prompt can name the chat that a reset moved on from
+            with suppress(AuthorityRefusal):  # not a chat of the apps, so nothing is bound to it
+                session_id = store.bindings.receipt(session_id).current_target
+        lineage = conversation(store, session_id)
+        with closing(self._read_only(self.home / "state.db")) as db:
+            row = db.execute("SELECT title, source, COALESCE(created_source, '') AS made_by, hidden FROM sessions"
+                             " WHERE id = ?", (lineage[-1],)).fetchone()
+            if row is None:
+                return None
+            # A reply names the platform of its turn, so here a person goes on in the chat of an automation.
+            if canonical_bot_chat(store, lineage[-1]) or kind != "reply" and row["source"] in AUTOMATIONS:
+                return Sender(lineage[0], None)
+            helpers = set(_NOT_A_PERSONS) - AUTOMATIONS
+            if row["hidden"] or row["source"] in helpers or row["made_by"] in helpers:
+                return Sender(lineage[0], False)
+        return Sender(lineage[0], "low" not in split_title(row["title"] or "")[0])
 
     @staticmethod
     def _asked(authority: Any) -> frozenset[str]:
@@ -387,8 +420,13 @@ class Worker:
         recent = self.clock() - record.reply_at < OLD_SECONDS or record.pinned and chat.pinned
         wants_pin = bool(base) and recent and (
             status == NEEDS_YOU or status == DONE and not auto_wait and "⏱" not in chat.title)
-        self._pin(served.store, chat, record, "low" not in marks and (waits or wants_pin),
-                  f"{status} {waits} {record.reply_at}", noticed.about())
+        wants_pin = "low" not in marks and (waits or wants_pin)
+        self._pin(served.store, chat, record, wants_pin, f"{status} {waits} {record.reply_at}", noticed.about())
+        if reply and (judged.status or record.ask_failures or "low" in marks):
+            # What the reply earns by itself: an open prompt or the next turn does not change that.
+            waiting = auto_wait or "⏱" in chat.title
+            earns = "low" not in marks and (judged.status == NEEDS_YOU or judged.status == DONE and not waiting)
+            self.push.report(root, reply.at, earns if judged.status or "low" in marks else None)
         if chat.source == "discord" and chat.title and not busy:
             on = self.discord_names()
             self._sync_thread(served, chat, chat.title if on else _plain(self.records.get(root), chat.title),
