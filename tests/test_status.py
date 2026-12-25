@@ -704,6 +704,25 @@ def test_nothing_is_sent_for_a_chat_that_changes_during_the_last_checks(chats, c
     assert chats.asked == []
 
 
+@pytest.mark.parametrize("change", ["archived = 1", "hidden = 1", "title = NULL", "undo"])
+def test_nothing_is_sent_for_a_group_that_changes_while_the_groups_are_read(chats, change):
+    chats.sql("UPDATE sessions SET source = 'telegram', chat_type = 'group', chat_id = '-100' WHERE id = 'chat'")
+    chats.reply("The show rate is 41%.")
+    armed = []
+
+    def groups():
+        if armed:
+            chats.sql("UPDATE messages SET active = 0" if change == "undo" else
+                      f"UPDATE sessions SET {change} WHERE id = 'chat'")
+        return frozenset({"-100"})
+
+    chats.worker.telegram_groups = groups
+    chats.worker.redact = lambda text: armed.append(1) or text
+    chats.pass_()
+    assert armed
+    assert chats.asked == []
+
+
 def test_an_unpin_is_noted_also_when_the_pass_stops_for_a_newer_reply(chats, mark):
     chats.reply("The show rate is 41%.")
     chats.pass_()

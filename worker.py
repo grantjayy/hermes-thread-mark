@@ -301,11 +301,13 @@ class Worker:
             return record
         try:
             key, text = self.jev_key(), self.redact(reply.text)
-            # Both can take time. Nothing leaves for a chat archived, untitled, undone or switched off meanwhile.
-            if not self._active() or self._last_reply(db, store, lineage) != reply:
+            # Both can take time. Nothing leaves for a chat archived, untitled, undone or switched off meanwhile. The
+            # settings are read first, because that takes time too; the last two look only at the database.
+            if (not self._active() or self._chat(db, chat.id, chat.root) is None
+                    or self._last_reply(db, store, lineage) != reply):
                 return None
-            now = self._chat(db, chat.id, chat.root)  # last, because the checks above take time too
-            if now is None or not record.parts(now.title)[2]:
+            now = db.execute(f"SELECT title FROM sessions WHERE id = ? AND {_ELIGIBLE}", (chat.id,)).fetchone()
+            if now is None or not record.parts(now["title"] or "")[2]:
                 return None
             answers = self.ask(text, key)
         except Exception as exc:
