@@ -1389,6 +1389,7 @@ class Thread:
         self.readable = True  # the right to read them
         self.cut, self.comes_back = None, False  # that right goes after so many messages, and may be back at once
         self.reading = lambda: None  # what happens while the worker reads
+        self.waiting = False  # a rename has arrived and waits for the gate
         self.line(MessageType.thread_starter_message, "", 42)
         self.talk(1)
 
@@ -1429,6 +1430,7 @@ class Thread:
         if sum(m.author.id == 1 and m.created_at.timestamp() > self.clock() - 600 for m in self.lines) >= 2:
             self.wrong.append(f"{name} is the third in ten minutes")
         if self.gate is not None:
+            self.waiting = True
             await self.gate.wait()
         if self.trouble == "timeout":
             raise ConnectionTimeoutError("never sent")
@@ -1667,7 +1669,10 @@ def test_a_reload_waits_for_the_rename_that_is_still_under_way(chats, discord_ch
     chats.reply("Approved?", "thread")
     chats.pass_(discord_chat.runner)
     (_, flying), = chats.worker._renames.values()
-    while not chats.records.get("thread").thread:
+    # The first rename must have reached Discord: a stopped worker does not start one any more.
+    deadline = time.monotonic() + 30
+    while not thread.waiting:
+        assert time.monotonic() < deadline and not flying.done()
         time.sleep(0.01)
     chats.reply("✅ Done.", "thread")
     discord_chat.replace_worker()
@@ -2485,6 +2490,45 @@ def phone(chats, monkeypatch):
         return sent
 
     return SimpleNamespace(push=push, reply=reply, wait=wait, sent=sent, gate=gate)
+
+
+def test_every_loaded_copy_of_the_connector_gets_the_gate(phone, monkeypatch):
+    import sys
+    import types
+
+    def load(name):
+        module = types.ModuleType(name)
+        module._deliver_in_background = lambda payload, relay=None: None
+        monkeypatch.setitem(sys.modules, name, module)
+        return module
+
+    def gated(module):
+        return getattr(module, "_pinned_only_gates", {}).get("default") is phone.gate
+
+    prefix = "hermes_plugins.hermes_mobile_app_connector"
+    first = next(name for name in sys.modules if name.startswith(prefix) and name.endswith(".push.adapter"))
+    monkeypatch.setitem(sys.modules, "hermes_plugins.other", types.ModuleType("other"))
+    last = types.ModuleType("last")
+    monkeypatch.setitem(sys.modules, "hermes_plugins.last", last)
+    phone.gate.attach()
+    before = len(sys.modules), next(reversed(sys.modules))
+
+    # A copy takes the place of another plugin: as many modules as before, and the same one is the newest.
+    monkeypatch.delitem(sys.modules, "hermes_plugins.other")
+    second = load(f"{prefix}__home_2.push.adapter")
+    monkeypatch.delitem(sys.modules, "hermes_plugins.last")
+    monkeypatch.setitem(sys.modules, "hermes_plugins.last", last)
+    assert (len(sys.modules), next(reversed(sys.modules))) == before
+    phone.gate.attach()
+    assert gated(second)
+
+    same = load(first)  # a reload under the same name
+    late = load(f"{prefix}__home_3.push.adapter")
+    del late._deliver_in_background  # still loading at the first look
+    phone.gate.attach()
+    late._deliver_in_background = lambda payload, relay=None: None
+    phone.gate.attach()
+    assert gated(same) and gated(late)
 
 
 @pytest.mark.parametrize("title, text, notifies", [

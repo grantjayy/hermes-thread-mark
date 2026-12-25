@@ -81,8 +81,13 @@ class PinnedOnly:
 
     def attach(self) -> None:
         """Put the gate in front of every loaded copy of the connector. A reload of it loads a new copy."""
-        for name, module in list(sys.modules.items()):
+        # Every pass reads all names: a reload can leave the number of modules and the newest one as they were. Names
+        # alone cost a third of names with modules, and a gateway holds thousands.
+        for name in list(sys.modules):
             if name.startswith(_CONNECTOR) and name.endswith(".push.adapter"):
+                module = sys.modules.get(name)
+                if module is None:  # unloaded meanwhile
+                    continue
                 gates = getattr(module, "_pinned_only_gates", None)
                 if gates is None:
                     send = getattr(module, "_deliver_in_background", None)
