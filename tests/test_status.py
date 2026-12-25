@@ -2272,6 +2272,43 @@ def test_the_settings_are_read_as_they_are_at_one_moment(plugin, monkeypatch, ch
     thread.join(timeout=10)
 
 
+def test_only_the_profiles_own_settings_switch_it_off(tmp_path, monkeypatch):
+    """The default profile's file can be missing, also for a moment. Off would forget what the person unpinned."""
+    import hermes_cli.config
+    import yaml
+    from hermes_cli.plugins import discover_plugins
+    from test_mark import FILES, PACKAGE
+
+    root = tmp_path / ".hermes"
+    home = root / "profiles" / "case"
+    target = home / "plugins" / "hermes-thread-mark"
+    target.mkdir(parents=True)
+    for name in FILES:
+        (target / name).write_bytes((PACKAGE / name).read_bytes())
+    entry = {"hermes-thread-mark": {"settings": {"session_status": True}}}
+    (home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["hermes-thread-mark"], "entries": entry}}))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    discover_plugins(force=True)
+    (thread,) = [t for t in threading.enumerate() if t.name == "session-status"]
+    worker, load = thread._target.__self__, hermes_cli.config.load_config_readonly
+    assert worker.root == root.resolve()
+    assert (worker.enabled(""), worker.enabled("-100")) == (True, False)
+
+    (root / "config.yaml").write_text(yaml.safe_dump({"telegram": {"free_response_chats": ["-100"]}}))
+    assert (worker.enabled(""), worker.enabled("-100")) == (True, True)
+    changes = count(1)
+
+    def load_and_change():
+        (root / "config.yaml").write_text(yaml.safe_dump({"telegram": {"free_response_chats": ["-100"]}, "n": next(changes)}))
+        return load()
+
+    monkeypatch.setattr(hermes_cli.config, "load_config_readonly", load_and_change)
+    assert (worker.enabled(""), worker.enabled("-100")) == (True, False)  # a group waits while they keep changing
+    worker.stop.set()
+    thread.join(timeout=10)
+
+
 def test_the_gateway_still_has_what_the_worker_reads():
     import inspect
 

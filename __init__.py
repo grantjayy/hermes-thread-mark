@@ -151,16 +151,22 @@ def register(ctx) -> None:
 
         return in_home(load_config_readonly, root), in_home(load_config_readonly)
 
+    def switched_on() -> bool:
+        return in_home(lambda: ctx.get_config("session_status", False)) is True
+
     def enabled(group: str = "") -> bool:
-        """Switched on, and *group*, a Telegram group, is one of the person's own. Both answers are of one moment:
-        Hermes hands out the same settings until they change, and then this asks again."""
+        """Switched on, which only this profile's settings decide, and *group*, a Telegram group, is one of the
+        person's own. For a group both answers are of one moment: when the settings changed meanwhile, this asks
+        again."""
+        if not group:
+            return switched_on()
         for _ in range(5):
             before = configs()
-            listed = (before[0].get("telegram") or {}).get("free_response_chats") or () if group else ()
-            on = in_home(lambda: ctx.get_config("session_status", False)) is True
-            if all(new is old for new, old in zip(configs(), before)):
-                return on and (not group or group in {str(chat) for chat in listed})
-        return False  # they keep changing, so this waits for the next pass
+            listed = (before[0].get("telegram") or {}).get("free_response_chats") or ()
+            on = switched_on()
+            if configs() == before:
+                return on and group in {str(chat) for chat in listed}
+        return False  # they keep changing, so this group waits for the next pass
 
     data = Path(ctx.state.data_dir)
     # Off and never on: no file, no thread.
