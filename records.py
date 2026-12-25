@@ -77,12 +77,14 @@ class Record:
         """Whether the person typed a ⏱️ in front of the title or took it out there, instead of with /mark. ``None``
         when they did neither. New words without our status are another title, not an edit of this one."""
         ours = self.written
-        if title in (ours.title, self.trying.title):
+        if title == ours.title or title and title == self.trying.title:
             return None
         (marks, status, base), had = self.parts(title), "wait" in split_title(ours.title)[0]
         edited = bool(status) or base == ours.base or not ours.status
         if "wait" in marks:
             return None if had and edited or self.found_wait and not ours.title else True
+        if not title:
+            return False
         return False if had and edited else None
 
 
@@ -146,7 +148,7 @@ class Records:
         typed = record.typed_wait(title)
         if typed is not None:
             changed["manual_wait"] = typed
-        if record.written.title and title not in (record.written.title, record.trying.title):
+        if title != record.written.title and not (title and title == record.trying.title):
             _, status, base = record.parts(title)  # a status that is gone from the title is no longer ours
             changed["written"] = Written(title, title, status, base)
         if pinned is False and (record.pinned or record.pin_seen):

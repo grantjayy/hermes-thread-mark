@@ -144,12 +144,15 @@ class Worker:
 
     def sweep(self, db: sqlite3.Connection, served: Served, asked: frozenset[str] | None = None) -> None:
         asked = self._asked(served.authority) if asked is None else asked
+        self._notice_all(db, served.store)
         self._unpin_archived(db, served.store)
         outside = self._outside_watches()
         titled = [r["id"] for r in db.execute(f"SELECT id FROM sessions WHERE {_ELIGIBLE} AND title IS NOT NULL")]
-        # An untitled chat has nothing to show a status on; it matters while it asks, or while our pin is on it.
+        # An untitled chat has nothing to show a status on; it matters while it asks, while our pin is on it, or while
+        # an unpin holds.
         untitled = {served.store.lineage.tip(owner) for owner in asked} | {
-            served.store.lineage.tip(root) for root, record in self.records.all().items() if record.pinned}
+            served.store.lineage.tip(root) for root, record in self.records.all().items()
+            if record.pinned or record.pin_refused}
         for chat_id in dict.fromkeys([*titled, *sorted(untitled)]):
             if not self._active():
                 return
@@ -159,6 +162,18 @@ class Worker:
                 if self.stop.is_set():
                     return
                 logger.exception("session status: chat %s failed", chat_id)
+
+    def _notice_all(self, db: sqlite3.Connection, store: Any) -> None:
+        """Note hand edits in every chat known here, also one that shows no status because it is hidden or untitled."""
+        for root in self.records.all():
+            with self.records.writing:
+                chain = store.lineage.chain(root)
+                rows = [db.execute("SELECT title, pinned FROM sessions WHERE id = ?", (i,)).fetchone() for i in chain]
+                if not rows or rows[-1] is None or not self._active():
+                    continue
+                # Compression moves the title to the new session a moment after it made that session.
+                if rows[-1]["title"] or not any(row and row["title"] for row in rows):
+                    self.records.notice(root, rows[-1]["title"] or "", bool(rows[-1]["pinned"]))
 
     # Reading
 
@@ -208,7 +223,9 @@ class Worker:
                 if found == status and _unnumbered(base) == _unnumbered(parent.written.base):
                     return Record(written=Written(chat.title, chat.title, status, base))
         record = record or Record()
-        return replace(record, found_wait="wait" in record.parts(chat.title)[0] and not record.manual_wait)
+        marks, _, base = record.parts(chat.title)
+        return replace(record, written=Written(chat.title, chat.title, "", base),
+                       found_wait="wait" in marks and not record.manual_wait)
 
     @staticmethod
     def _last_reply(db: sqlite3.Connection, store: Any, lineage: tuple[str, ...]) -> Reply | None:
@@ -308,11 +325,18 @@ class Worker:
             return
         with self.records.writing:  # first of all, because this pass can stop early or fail
             chat = self._chat(db, chat_id, root) or chat
-            self.records.notice(root, chat.title, chat.pinned)
+            if chat.title:
+                self.records.notice(root, chat.title, chat.pinned)
             before = self._record(served.store, chat)
-        reply = self._last_reply(db, served.store, lineage) if chat.title else None
-        record = (self._judge(db, served.store, chat, lineage, before, reply) if reply
-                  else replace(before, reply_at=0.0, marked="", answers=None))
+        reply = self._last_reply(db, served.store, lineage)
+        if reply and chat.title:
+            record = self._judge(db, served.store, chat, lineage, before, reply)
+        elif reply and reply.at != before.reply_at:  # nothing of an untitled chat is sent; Jev is due once it has a title
+            marked = marked_status(reply.text)
+            due = self.clock() if needs_jev(marked, reply.text) else 0.0
+            record = replace(before, reply_at=reply.at, marked=marked, answers=None, ask_after=due, ask_failures=0)
+        else:
+            record = before if reply else replace(before, reply_at=0.0, marked="", answers=None)
         if record is None:
             return
         with self.records.writing:
@@ -325,7 +349,7 @@ class Worker:
         chat = self._chat(db, chat_id, root)
         if chat is None or not self._active():
             return
-        noticed = self.records.notice(root, chat.title, chat.pinned) or before
+        noticed = (self.records.notice(root, chat.title, chat.pinned) if chat.title else self.records.get(root)) or before
         if reply and record != before and self._last_reply(db, served.store, lineage) != reply:
             return  # a newer reply came meanwhile
         waits = root in asked
@@ -365,7 +389,7 @@ class Worker:
             status, wanted = "", compose_title(own, "", base)
         if wanted == chat.title or record.written[:2] == (chat.title, wanted):
             return chat
-        if not wanted and not record.written.title:
+        if not wanted and record.found_wait:
             return chat  # a title of only a ⏱️ that we never touched
         title = self._write_title(store, chat, Written(wanted, wanted, status, base))
         if title is None:

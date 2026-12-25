@@ -480,6 +480,95 @@ def test_an_unpinned_prompt_from_before_the_upgrade_holds_without_a_reply(chats)
     assert not chats.pinned()
 
 
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_status_typed_after_the_title_was_cleared_is_theirs(chats, mark, marked):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", None)
+    chats.pass_()
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "✅ My list")
+    if marked:
+        mark("top")
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.off()
+    assert chats.store.sessions.get_title("chat").replace(" ", "") == ("🔺" if marked else "") + "✅Mylist"
+
+
+def test_a_title_that_compression_has_not_moved_yet_is_not_cleared(chats):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    _compress(chats)
+    chats.sql("UPDATE sessions SET title = NULL WHERE id = 'tip'")
+    chats.sql("UPDATE sessions SET title = '✅ Contract review' WHERE id = 'chat'")
+    chats.pass_()
+    chats.sql("UPDATE sessions SET title = NULL WHERE id = 'chat'")
+    chats.sql("UPDATE sessions SET title = '✅ Contract review' WHERE id = 'tip'")
+    chats.reply("Approved?", "tip")
+    assert chats.title("tip") == "✋ Contract review"
+    chats.off()
+    assert chats.store.sessions.get_title("tip") == "Contract review"
+
+
+def test_an_unpin_of_a_hidden_chat_is_noted(chats):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.sql("UPDATE sessions SET hidden = 1, pinned = 0 WHERE id = 'chat'")
+    chats.pass_()
+    chats.sql("UPDATE sessions SET hidden = 0, pinned = 1 WHERE id = 'chat'")
+    chats.reply("⏳ Running.")
+    chats.pass_()
+    assert chats.pinned()
+    chats.off()
+    assert chats.pinned()
+
+
+def test_a_wait_typed_before_the_first_reply_can_be_taken_out(chats):
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏱️ Contract review")
+    chats.pass_()
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == "⏱️ Contract review"
+    chats.store.sessions.set_title("chat", "Contract review")
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == "Contract review"
+    chats.reply("✅ Sent.")
+    assert chats.title() == "✅ Contract review"
+    assert chats.pinned()
+
+
+def test_unpinning_a_prompt_of_an_untitled_chat_does_not_hide_the_next_one(chats):
+    chats.store.sessions.set_title("chat", None)
+    chats.open = {"chat": ["approval"]}
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.open = {}
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.open = {"chat": ["approval"]}
+    chats.pass_()
+    assert chats.pinned()
+    assert chats.asked == []
+
+
+@pytest.mark.parametrize("first, then", [("Contract review", None), (None, "Contract review")])
+def test_an_unpinned_prompt_holds_when_only_the_title_changes(chats, first, then):
+    chats.store.sessions.set_title("chat", first)
+    chats.reply("✅ Sent.")
+    chats.open = {"chat": ["approval"]}
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.store.sessions.set_title("chat", then)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+
+
 def test_an_unpin_is_noted_also_when_the_pass_stops_for_a_newer_reply(chats, mark):
     chats.reply("The show rate is 41%.")
     chats.pass_()
@@ -1980,12 +2069,12 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
     # Each run uses a few kinds of events, so that these meet each other often enough to matter.
     kinds = pick.sample([("turn", "stop"), ("ask",), ("rename",), ("rename", "edit"), ("mark",), ("pin", "pin"),
                          ("pin", "late"), ("compress",), ("watch",), ("off", "on"), ("reload",), ("day",),
-                         ("archive",), ("type wait", "edit"), ("late",)], 4)
+                         ("archive",), ("type wait", "edit"), ("late",), ("clear", "rename"), ("hide", "pin")], 4)
     # What the person set: the words, their marks, and whether they pinned it.
     words, marks, theirs, tip, count = "Contract review", set(), False, "chat", 0
 
     def split():
-        return (chats.records.get("chat") or chats.worker_module.Record()).parts(chats.store.sessions.get_title(tip))
+        return (chats.records.get("chat") or chats.worker_module.Record()).parts((chats.store.sessions.get_title(tip) or ""))
 
     for _ in range(60):
         event = pick.choice(["reply", "pass", "pass", *(e for kind in kinds for e in kind)])
@@ -2007,8 +2096,8 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             chats.store.sessions.set_title(tip, words)
             chats.records.change("chat", manual_wait=False, found_wait=False)
         elif event == "edit":  # the words behind the emoji, as the apps' rename box offers them
-            title = chats.store.sessions.get_title(tip)
-            if title.endswith(words):
+            title = (chats.store.sessions.get_title(tip) or "")
+            if words and title.endswith(words):
                 count += 1
                 chats.store.sessions.set_title(tip, title.removesuffix(words) + f"Edited {count}")
                 words = f"Edited {count}"
@@ -2038,14 +2127,24 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             chats.worker.records = chats.records
         elif event == "day":
             chats.now += 90_000
+        elif event == "clear":  # the title, until the next one
+            words, marks = "", set()
+            chats.store.sessions.set_title(tip, None)
+            chats.records.change("chat", manual_wait=False, found_wait=False)
+            chats.pass_() if chats.on else None  # a new name within one pass looks like an edit of the old one
+        elif event == "hide":  # and unpin; a pin shows the chat again
+            chats.sql("UPDATE sessions SET hidden = 1, pinned = 0 WHERE id = ?", tip)
+            theirs = False
+            chats.pass_() if chats.on else None
+            chats.sql("UPDATE sessions SET hidden = 0 WHERE id = ?", tip)
         elif event == "late":  # the pass stops, because a newer reply comes while Jev answers
             chats.reply("Progress report.", tip)
             late = iter(["⏳ Running."])
             chats.during_jev = lambda late=late, tip=tip: [chats.reply(text, tip) for text in late]
         elif event == "type wait" and not (chats.records.get("chat") or chats.worker_module.Record()).idle:
             chats.pass_() if chats.on else None  # new words and a ⏱️ between two passes look like an edit of the words
-            title = chats.store.sessions.get_title(tip)
-            if chats.on and "⏱️" not in title and len(title) < 97:  # one that is there before the first pass counts as automatic
+            title = (chats.store.sessions.get_title(tip) or "")
+            if chats.on and words and "⏱️" not in title and len(title) < 97:  # one that is there before the first pass counts as automatic
                 front = next((i for i, c in enumerate(title) if c not in "🔺🐌"), len(title))
                 gap = " " if title[front:front + 1].isalpha() else ""
                 chats.store.sessions.set_title(tip, f"{title[:front]}⏱️{gap}{title[front:]}")
@@ -2059,11 +2158,11 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
         if event == "pass" and chats.on:
             chats.pass_()
             chats.pass_()  # the first one stops when a newer reply comes meanwhile
-            title, (_, _, base) = chats.store.sessions.get_title(tip), split()
+            title, (_, _, base) = (chats.store.sessions.get_title(tip) or ""), split()
             assert base == words, (event, title)
             front = title.removesuffix(words)
             assert sum(front.count(s) for s in ("✋", "⏳", "✅", "⚠️")) <= 1, title
-            if len(words) == 100:
+            if len(words) in (0, 100):
                 pass  # no room to show what the pin is for
             elif "🐌" in front or not ("✋" in front or "✅" in front and "⏱️" not in front):
                 assert chats.pinned(tip) == theirs, title
@@ -2071,11 +2170,11 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
                 assert chats.pinned(tip) or chats.records.get("chat").pin_refused, title
             before = chats.records.all()
             chats.pass_()
-            assert (chats.store.sessions.get_title(tip), chats.records.all()) == (title, before)
+            assert ((chats.store.sessions.get_title(tip) or ""), chats.records.all()) == (title, before)
         if theirs:
             assert chats.pinned(tip), event
     chats.off()
     emoji = {"top": "🔺", "low": "🐌", "wait": "⏱️"}
     prefix = "".join(emoji[m] for m in ("top", "low", "wait") if m in marks)
-    assert chats.store.sessions.get_title(tip).replace(" ", "") == f"{prefix}{words}".replace(" ", "")
+    assert (chats.store.sessions.get_title(tip) or "").replace(" ", "") == f"{prefix}{words}".replace(" ", "")
     assert chats.pinned(tip) == theirs
