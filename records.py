@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import NamedTuple
 
-from .titles import split_title
+from .titles import compose_title, split_title
 
 
 class Written(NamedTuple):
@@ -20,6 +21,15 @@ class Written(NamedTuple):
     wanted: str = ""
     status: str = ""
     base: str = ""
+
+
+class Sent(NamedTuple):
+    """Where a name we sent to a Discord thread came from: the chat, and its title without our status."""
+
+    root: str
+    marks: Sequence[str]
+    base: str
+    found_wait: bool
 
 
 @dataclass(frozen=True)
@@ -40,14 +50,11 @@ class Record:
     answers: dict[str, float] | None = None
     ask_after: float = 0.0
     ask_failures: int = 0
-    # The session key of the Discord thread that this chat renamed: one chat at a time answers for a thread. What the
-    # thread is called, and by whom, only Discord knows.
-    thread: str = ""
 
     @property
     def idle(self) -> bool:
         """Nothing is known here about the title or the pin: switched off, or not looked at yet."""
-        return replace(self, manual_wait=False, thread="") == Record()
+        return replace(self, manual_wait=False) == Record()
 
     def parts(self, title: str) -> tuple[list[str], str, str]:
         """``(marks, status, base)`` of the chat's current title. A status counts as ours only if this plugin
@@ -76,6 +83,7 @@ class Records:
         self._db = sqlite3.connect(folder / "status.sqlite3", check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA busy_timeout = 5000")
         self._db.execute("CREATE TABLE IF NOT EXISTS records (root TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS threads (key TEXT PRIMARY KEY, names TEXT NOT NULL)")
 
     def get(self, root: str) -> Record | None:
         with self._lock:
@@ -100,19 +108,50 @@ class Records:
                 self._db.execute("COMMIT")
         return record
 
-    def take_thread(self, root: str, key: str) -> None:
-        """From now on this chat answers for the thread's name, not the one that had the thread before /new."""
-        with self._lock:
-            for other, record in self.all().items():
-                if record.thread == key and other != root:
-                    self.change(other, thread="")
-            self.change(root, thread=key)
-
     def forget_chat(self, root: str) -> None:
-        """The title and the pin are the person's again. Kept: their own ⏱️, and that the Discord thread still has
-        a name of ours."""
-        kept = {field.name: field.default for field in fields(Record) if field.name not in ("manual_wait", "thread")}
-        self.change(root, **kept)
+        """The title and the pin are the person's again. Only their own ⏱️ stays known."""
+        kept = {field.name: field.default for field in fields(Record) if field.name != "manual_wait"}
+        if self.change(root, **kept) == Record():
+            self.drop(root)
+
+    def threads(self) -> dict[str, dict[str, Sent]]:
+        """By session key of the Discord thread: each name of ours it can show."""
+        with self._lock:
+            rows = self._db.execute("SELECT key, names FROM threads").fetchall()
+        return {key: {name: Sent(*sent) for name, sent in json.loads(names).items()} for key, names in rows}
+
+    def plain_name(self, key: str, name: str) -> str:
+        """What to give a thread back for *name*: itself when it is not ours. The ⏱️ stays while the person has set it
+        on the chat that sent the name, which is asked now because /mark can change it at any time."""
+        with self._lock:
+            sent = self.threads().get(key, {}).get(name)
+            if sent is None:
+                return name
+            theirs = sent.found_wait or (self.get(sent.root) or Record()).manual_wait
+        return compose_title([m for m in sent.marks if m != "wait" or theirs], "", sent.base)
+
+    def note_thread(self, key: str, name: str, sent: Sent) -> None:
+        """Before *name* is sent. The earlier names stay: when this one does not arrive, one of them is shown."""
+        self._change_thread(key, lambda names: {**names, name: sent})
+
+    def settle_thread(self, key: str, name: str = "") -> None:
+        """The thread shows *name*, so no other name of ours is out there. Who sent it stays as noted, also when
+        another chat now has the same title. No *name*: none is ours."""
+        self._change_thread(key, lambda names: {name: names[name]} if name in names else {})
+
+    def _change_thread(self, key: str, change: Callable[[dict[str, Sent]], dict[str, Sent]]) -> None:
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                before = self.threads().get(key, {})
+                names = change(before)
+                if names and names != before:
+                    self._db.execute("INSERT OR REPLACE INTO threads VALUES (?, ?)",
+                                     (key, json.dumps(names, ensure_ascii=False)))
+                elif not names and before:
+                    self._db.execute("DELETE FROM threads WHERE key = ?", (key,))
+            finally:
+                self._db.execute("COMMIT")
 
     def drop(self, root: str) -> None:
         with self._lock:
