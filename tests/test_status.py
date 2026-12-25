@@ -112,7 +112,7 @@ def test_a_chat_moves_through_its_states(chats):
     chats.reply("✅ Sent and verified.")
     chats.turn("terminal", "completed")
     assert chats.title() == "✅ Contract review"
-    assert not chats.pinned()
+    assert chats.pinned()
 
 
 @pytest.mark.parametrize("reply, answers, status", [
@@ -130,10 +130,62 @@ def test_status_of_a_reply(chats, reply, answers, status):
     assert chats.title() == f"{status} Contract review"
 
 
-def test_an_answer_is_done_and_not_pinned(chats):
+def test_a_finished_chat_is_pinned_until_the_person_unpins_it_or_goes_on(chats):
     chats.reply("The show rate is 41%.")
     assert chats.title() == "✅ Contract review"
+    assert chats.pinned()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.pass_()
     assert not chats.pinned()
+    chats.reply("And 43% last week.")
+    chats.pass_()
+    assert chats.pinned()
+    chats.now += 90 * 86400
+    chats.pass_()
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("wait", ["mark", "watch", "reply"])
+def test_a_finished_chat_that_waits_on_someone_is_not_pinned(chats, plugin, monkeypatch, wait):  # noqa: F811
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    assert chats.pinned()
+    if wait == "mark":
+        asyncio.run(plugin.module.mark_session_title("wait", "chat", chats.records))
+    elif wait == "watch":
+        _watch(chats, "sms")
+    else:
+        chats.answers = {**CALM, "outside": 0.99}
+        chats.reply("✅ Sent. Sam must still sign.")
+    assert chats.title() == "⏱️✅ Contract review"
+    assert not chats.pinned()
+    chats.answers = CALM
+    chats.reply("Approved?")
+    chats.pass_()
+    assert chats.pinned()  # a question is pinned also while the chat waits
+
+
+@pytest.mark.parametrize("reply, status", [("✅ Sent.", "✅"), ("Approved?", "✋")])
+@pytest.mark.parametrize("theirs", [True, False])
+def test_a_low_chat_is_only_pinned_by_the_person(chats, plugin, monkeypatch, reply, status, theirs):  # noqa: F811
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    if theirs:
+        chats.store.sessions.set_pinned("chat", True)
+    chats.reply(reply)
+    chats.pass_()
+    assert chats.pinned()
+    asyncio.run(plugin.module.mark_session_title("low", "chat", chats.records))
+    assert chats.title() == f"🐌{status} Contract review"
+    assert chats.pinned() is theirs
+    asyncio.run(plugin.module.mark_session_title("low", "chat", chats.records))
+    chats.pass_()
+    assert chats.pinned()
 
 
 @pytest.mark.parametrize("theirs", [True, False])
@@ -146,9 +198,9 @@ def test_an_eyes_status_of_an_earlier_version_becomes_done(chats, theirs, end):
     chats.sql("UPDATE sessions SET title = '👀 Contract review', pinned = 1 WHERE id = 'chat'")
     if end == "on":
         assert chats.title() == "✅ Contract review"
-    else:
-        chats.off()
-        assert chats.store.sessions.get_title("chat") == "Contract review"
+        assert chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "Contract review"
     assert chats.pinned() is theirs
     assert len(chats.asked) == 1  # Jev is not asked again
 
@@ -221,11 +273,12 @@ def test_text_the_person_cannot_see_is_never_read(chats, columns):
 
 
 def test_undoing_the_last_exchange_brings_back_the_status_before_it(chats):
-    chats.reply("✅ Done.")
+    chats.reply("⏳ Running.")
     question = chats.reply("Approved?")
     assert chats.title() == "✋ Contract review"
+    assert chats.pinned()
     chats.sql("UPDATE messages SET active = 0 WHERE id = ?", question)
-    assert chats.title() == "✅ Contract review"
+    assert chats.title() == "⏳ Contract review"
     assert not chats.pinned()
 
 
@@ -369,8 +422,8 @@ def test_two_sessions_that_continue_the_same_parent_are_one_conversation(chats, 
     assert chats.title("tip") == "✋ Contract review"
     assert chats.store.sessions.get_title("piece") is None
     chats.open = {}
-    chats.reply("✅ Done.", "tip")
-    assert chats.title("tip") == "✅ Contract review"
+    chats.reply("⏳ Running.", "tip")
+    assert chats.title("tip") == "⏳ Contract review"
     assert not chats.pinned("tip")
     chats.store.sessions.set_pinned("tip", True)
     chats.pass_()
@@ -409,7 +462,7 @@ def test_after_compression_a_new_pin_of_the_person_is_theirs(chats):
     chats.reply("Approved?")
     chats.pass_()
     _compress(chats)
-    chats.reply("✅ Done.", "tip")
+    chats.reply("⏳ Running.", "tip")
     chats.pass_()
     assert not chats.pinned("tip")
     chats.store.sessions.set_pinned("tip", True)
@@ -1541,6 +1594,10 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             title, (_, _, base) = chats.store.sessions.get_title(tip), split()
             assert base == words, (event, title)
             assert sum(title.count(s) for s in ("✋", "⏳", "✅", "⚠️")) <= 1, title
+            if "🐌" in title or not ("✋" in title or "✅" in title and "⏱️" not in title):
+                assert chats.pinned(tip) == theirs, title
+            else:
+                assert chats.pinned(tip) or chats.records.get("chat").pin_refused, title
             before = chats.records.all()
             chats.pass_()
             assert (chats.store.sessions.get_title(tip), chats.records.all()) == (title, before)

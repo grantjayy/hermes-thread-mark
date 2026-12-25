@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 TICK_SECONDS = 2.0
 # Time alone changes some states (a pin that expires), so an unchanged store is still read this often.
 IDLE_PASS_SECONDS = 30.0
-# A question nobody answered for this long is history, not something that needs the person now.
+# A question or a result left this long is history, not something for the top of the list.
 OLD_SECONDS = 90 * 86400
 RETRY_SECONDS = 60.0
 RETRY_MAX_SECONDS = 3600.0
@@ -325,8 +325,10 @@ class Worker:
         shown = record.written.status if busy and chat.source == "telegram" else status
         if chat.title:
             chat = self._title(served.store, chat, record, shown)
-        recent = self.clock() - record.reply_at < OLD_SECONDS
-        self._pin(served.store, chat, record, waits or bool(chat.title) and status == NEEDS_YOU and recent)
+        marks = {*record.parts(chat.title)[0], *(("wait",) if auto_wait else ())}
+        wants_pin = bool(chat.title) and self.clock() - record.reply_at < OLD_SECONDS and (
+            status == NEEDS_YOU or status == DONE and "wait" not in marks)
+        self._pin(served.store, chat, record, "low" not in marks and (waits or wants_pin))
         if chat.source == "discord" and chat.title and not busy:
             on = self.discord_names()
             self._sync_thread(served, chat, chat.title if on else _plain(self.records.get(root), chat.title),
