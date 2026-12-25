@@ -84,7 +84,6 @@ class Worker:
         self.enabled, self.jev_key, self.redact, self.telegram_groups = enabled, jev_key, redact, telegram_groups
         self.discord_names, self.ask, self.clock = discord_names, ask, clock
         self.stop = threading.Event()
-        self._groups: frozenset[str] = frozenset()  # the Telegram groups of the person, as last read
         # By conversation: the rename under way, the one that needs nothing more, and the one to try again later
         # with its failures in a row. A target is (title, switched off).
         self._renames: dict[str, tuple[tuple[str, bool], Future[float]]] = {}
@@ -145,7 +144,6 @@ class Worker:
 
     def sweep(self, db: sqlite3.Connection, served: Served, asked: frozenset[str] | None = None) -> None:
         asked = self._asked(served.authority) if asked is None else asked
-        self._groups = self.telegram_groups()
         self._notice_all(db, served.store)
         self._unpin_archived(db, served.store)
         outside = self._outside_watches()
@@ -188,14 +186,16 @@ class Worker:
             owner for owner, live in list(authority.sessions.items())
             if live.controls.waiting_kinds() or open_requests(live.event_stream, owner))
 
-    def _chat(self, db: sqlite3.Connection, chat_id: str, root: str) -> Chat | None:
-        """The chat as it is now, or ``None`` once it is archived, hidden or not the person's own."""
+    def _chat(self, db: sqlite3.Connection, chat_id: str, root: str, groups: frozenset[str] | None = None) -> Chat | None:
+        """The chat as it is now, or ``None`` once it is archived, hidden or not the person's own. *groups* are the
+        person's Telegram groups when they were just read."""
         row = db.execute("SELECT id, source, title, pinned, parent_session_id, session_key, chat_id,"
                          f" chat_type FROM sessions WHERE id = ? AND {_ELIGIBLE}", (chat_id,)).fetchone()
         if row is None:
             return None
         # A Telegram group with other members is not the owner's chat.
-        if row["source"] == "telegram" and row["chat_type"] != "dm" and row["chat_id"] not in self._groups:
+        if row["source"] == "telegram" and row["chat_type"] != "dm" and row["chat_id"] not in (
+                self.telegram_groups() if groups is None else groups):
             return None
         return Chat(id=row["id"], root=root, source=row["source"], title=row["title"] or "", pinned=bool(row["pinned"]),
                     parent=row["parent_session_id"] or "",
@@ -302,12 +302,15 @@ class Worker:
         elif not record.ask_after or self.clock() < record.ask_after:
             return record
         try:
-            key, text, self._groups = self.jev_key(), self.redact(reply.text), self.telegram_groups()
-            # All of that can take time, and so can the switch. Nothing leaves for a chat archived, untitled, moved,
-            # undone or switched off meanwhile, so the last two checks look only at the database.
-            if not self._active() or self._last_reply(db, store, lineage) != reply:
+            key, text = self.jev_key(), self.redact(reply.text)
+            # Both can take time, and so can the settings. Nothing leaves for a chat archived, untitled, moved, undone
+            # or switched off meanwhile, so the last two checks look only at the database.
+            if not self._active():
                 return None
-            now = self._chat(db, chat.id, chat.root)
+            groups = self.telegram_groups()
+            if self._last_reply(db, store, lineage) != reply:
+                return None
+            now = self._chat(db, chat.id, chat.root, groups)
             if now is None or not record.parts(now.title)[2]:
                 return None
             answers = self.ask(text, key)

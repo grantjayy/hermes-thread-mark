@@ -724,15 +724,27 @@ def test_nothing_is_sent_for_a_group_that_changes_during_the_last_checks(chats, 
     assert chats.asked == []
 
 
-def test_a_group_taken_off_the_list_is_left_alone_at_once(chats):
-    chats.sql("UPDATE sessions SET source = 'telegram', chat_type = 'group', chat_id = '-100' WHERE id = 'chat'")
-    chats.reply("The show rate is 41%.")
-    listed = [frozenset({"-100"}), frozenset()]
-    chats.worker.telegram_groups = lambda: listed.pop(0) if listed else frozenset()
+@pytest.mark.parametrize("moment", ["switch", "own request", "other request"])
+def test_a_group_taken_off_the_list_is_left_alone_at_once(chats, moment):
+    chats.add("group", "Family", source="telegram")
+    chats.sql("UPDATE sessions SET chat_type = 'group', chat_id = '-100' WHERE id = 'group'")
+    listed, redacted = {"-100"}, []
+    chats.worker.telegram_groups = lambda: frozenset(listed)
+    if moment == "other request":
+        chats.reply("The show rate is 41%.")
+        chats.reply("✅ Sent.", "group")
+    else:
+        chats.reply("The show rate is 41%.", "group")
+    if moment == "switch":
+        chats.worker.redact = lambda text: redacted.append(text) or text
+        chats.worker.enabled = lambda: not (redacted and listed.clear())
+    else:
+        chats.during_jev = listed.clear
     chats.pass_()
     chats.pass_()
-    assert chats.asked == []
-    assert chats.store.sessions.get_title("chat") == "Contract review"
+    assert not listed
+    assert len(chats.asked) == (moment != "switch")
+    assert (chats.store.sessions.get_title("group"), chats.pinned("group")) == ("Family", False)
 
 
 def test_an_unpin_is_noted_also_when_the_pass_stops_for_a_newer_reply(chats, mark):
