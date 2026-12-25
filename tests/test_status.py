@@ -1389,6 +1389,7 @@ class Thread:
         self.readable = True  # the right to read them
         self.cut, self.comes_back = None, False  # that right goes after so many messages, and may be back at once
         self.reading = lambda: None  # what happens while the worker reads
+        self.waiting = False  # a rename has arrived and waits for the gate
         self.line(MessageType.thread_starter_message, "", 42)
         self.talk(1)
 
@@ -1429,6 +1430,7 @@ class Thread:
         if sum(m.author.id == 1 and m.created_at.timestamp() > self.clock() - 600 for m in self.lines) >= 2:
             self.wrong.append(f"{name} is the third in ten minutes")
         if self.gate is not None:
+            self.waiting = True
             await self.gate.wait()
         if self.trouble == "timeout":
             raise ConnectionTimeoutError("never sent")
@@ -1667,7 +1669,10 @@ def test_a_reload_waits_for_the_rename_that_is_still_under_way(chats, discord_ch
     chats.reply("Approved?", "thread")
     chats.pass_(discord_chat.runner)
     (_, flying), = chats.worker._renames.values()
-    while not chats.records.get("thread").thread:
+    # The first rename must have reached Discord: a stopped worker does not start one any more.
+    deadline = time.monotonic() + 30
+    while not thread.waiting:
+        assert time.monotonic() < deadline and not flying.done()
         time.sleep(0.01)
     chats.reply("✅ Done.", "thread")
     discord_chat.replace_worker()
