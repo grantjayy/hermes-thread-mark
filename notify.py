@@ -53,6 +53,8 @@ class PinnedOnly:
         self._answers: dict[str, Answer] = {}  # by turn
         self._verdicts: dict[tuple[str, float], bool | None] = {}
         self._changed = threading.Condition()
+        self._looked: tuple[int, str] | None = None  # the loaded modules when every connector had this gate
+        self._connectors: dict[str, Any] = {}
 
     # What Hermes and the worker tell
 
@@ -81,17 +83,32 @@ class PinnedOnly:
 
     def attach(self) -> None:
         """Put the gate in front of every loaded copy of the connector. A reload of it loads a new copy."""
+        # This runs every two seconds in each profile, and a gateway holds thousands of modules. A new one is always
+        # the last, so while count and last are the same, only the known copies can have changed.
+        try:
+            loaded = len(sys.modules), next(reversed(sys.modules), "")
+        except RuntimeError:  # another thread imports right now
+            loaded = None
+        if loaded is not None and loaded == self._looked and all(
+                sys.modules.get(name) is module and module._pinned_only_gates.get(self.profile) is self
+                for name, module in list(self._connectors.items())):
+            return
+        connectors: dict[str, Any] = {}
         for name, module in list(sys.modules.items()):
             if name.startswith(_CONNECTOR) and name.endswith(".push.adapter"):
                 gates = getattr(module, "_pinned_only_gates", None)
                 if gates is None:
                     send = getattr(module, "_deliver_in_background", None)
                     if not callable(send):
+                        loaded = None  # still loading: look again next time
                         continue
                     gates = module._pinned_only_gates = {}
                     module._deliver_in_background = _gated(send, gates)
                     logger.info("session status: phone notifications wait for the pin")
                 gates[self.profile] = self
+                connectors[name] = module
+        self._looked, self._connectors = None, connectors
+        self._looked = loaded
 
     def holds(self, payload: dict[str, Any]) -> bool:
         return (not self.closed and payload.get("kind") in {"reply", *_PROMPTS}

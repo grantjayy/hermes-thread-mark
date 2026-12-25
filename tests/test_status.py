@@ -2487,6 +2487,54 @@ def phone(chats, monkeypatch):
     return SimpleNamespace(push=push, reply=reply, wait=wait, sent=sent, gate=gate)
 
 
+def test_the_connector_is_looked_for_only_after_a_module_came_or_went(phone, monkeypatch):
+    import sys
+    import types
+
+    looks = []
+
+    class Modules(dict):
+        def items(self):
+            looks.append(1)
+            return super().items()
+
+    def connector(name):
+        module = types.ModuleType(name)
+        module._deliver_in_background = lambda payload, relay=None: None
+        return module
+
+    def gated(module):
+        return getattr(module, "_pinned_only_gates", {}).get("default") is phone.gate
+
+    modules = Modules(sys.modules)
+    monkeypatch.setattr(sys, "modules", modules)
+    name = next(n for n in modules if n.endswith(".push.adapter"))
+    phone.gate.attach()
+    looks.clear()
+    phone.gate.attach()
+    assert not looks
+
+    modules["something.else"] = types.ModuleType("something.else")
+    phone.gate.attach()
+    assert looks
+
+    # A reload under a new name, one under the same name, and one that is still loading at the first look.
+    modules["hermes_plugins.hermes_mobile_app_connector__home_2.push.adapter"] = second = connector("second")
+    phone.gate.attach()
+    modules[name] = same = connector(name)
+    phone.gate.attach()
+    modules["hermes_plugins.hermes_mobile_app_connector__home_3.push.adapter"] = late = types.ModuleType("late")
+    phone.gate.attach()
+    late._deliver_in_background = lambda payload, relay=None: None
+    phone.gate.attach()
+    assert gated(second) and gated(same) and gated(late)
+
+    # Another gate took the profile's place.
+    second._pinned_only_gates["default"] = None
+    phone.gate.attach()
+    assert gated(second)
+
+
 @pytest.mark.parametrize("title, text, notifies", [
     ("Contract review", "Approved?", True),
     ("Contract review", "✅ Sent.", True),
