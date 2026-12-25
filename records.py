@@ -9,7 +9,8 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import NamedTuple
 
-from .titles import split_title
+from .judge import verdict
+from .titles import DONE, NEEDS_YOU, split_title
 
 
 class Written(NamedTuple):
@@ -34,6 +35,10 @@ class Record:
     # This plugin pinned the chat; ``pin_refused``: the person then unpinned it.
     pinned: bool = False
     pin_refused: bool = False
+    # What the last pass saw: whether the chat had a pin, anybody's, and the status and reply it was about.
+    pin_seen: bool = False
+    known: bool = False  # looked at before, which nothing else tells once the title and the pin are gone
+    pin_about: str = ""
     # The last visible reply and what Jev said about it.
     reply_at: float = 0.0
     marked: str = ""
@@ -59,6 +64,31 @@ class Record:
         return split_title(title, (self.written.status,))
 
 
+    def about(self) -> str:
+        """What the pin is about. Records of an earlier version do not say, so it follows from their reply: a title
+        can be too long to show a status. A ✋ that the reply does not explain was a prompt."""
+        if self.pin_about:
+            return self.pin_about
+        shown = DONE if self.written.status == "👀" else self.written.status
+        judged = verdict(self.marked, self.answers).status
+        prompt = shown == NEEDS_YOU != judged
+        return f"{NEEDS_YOU if prompt else judged or shown} {prompt} {self.reply_at}"
+
+    def typed_wait(self, title: str) -> bool | None:
+        """Whether the person typed a ⏱️ in front of the title or took it out there, instead of with /mark. ``None``
+        when they did neither. New words without our status are another title, not an edit of this one."""
+        ours = self.written
+        if title == ours.title or title and title == self.trying.title:
+            return None
+        (marks, status, base), had = self.parts(title), "wait" in split_title(ours.title)[0]
+        edited = bool(status) or base == ours.base or not ours.status
+        if "wait" in marks:
+            return None if had and edited or self.found_wait and not ours.title else True
+        if not title:
+            return False
+        return False if had and edited else None
+
+
 def _load(data: str) -> Record:
     """A stored record. Fields that another version of the plugin wrote are left out, missing ones get their default."""
     known = {field.name for field in fields(Record)}
@@ -73,6 +103,8 @@ class Records:
     def __init__(self, folder: Path) -> None:
         folder.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        # Held while a title and its record are read and written as one pair, by the worker or by /mark.
+        self.writing = threading.RLock()
         self._db = sqlite3.connect(folder / "status.sqlite3", check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA busy_timeout = 5000")
         self._db.execute("CREATE TABLE IF NOT EXISTS records (root TEXT PRIMARY KEY, data TEXT NOT NULL)")
@@ -107,6 +139,26 @@ class Records:
                 if record.thread == key and other != root:
                     self.change(other, thread="")
             self.change(root, thread=key)
+
+    def notice(self, root: str, title: str, pinned: bool | None = None) -> Record | None:
+        """Note what the person changed by hand since the last write, before anything of ours is written over it."""
+        record = self.get(root)
+        if record is None or record.idle:
+            return record
+        changed: dict[str, object] = {} if record.known else {"known": True}
+        typed = record.typed_wait(title)
+        if typed is not None:
+            changed["manual_wait"] = typed
+        if title != record.written.title and not (title and title == record.trying.title):
+            _, status, base = record.parts(title)  # a status that is gone from the title is no longer ours
+            changed["written"] = Written(title, title, status, base)
+        if not title:
+            changed["found_wait"] = False  # it went with the title; one in the next title is new
+        if pinned:
+            changed["pin_seen"] = True
+        if pinned is False and (record.pinned or record.pin_seen):
+            changed |= {"pinned": False, "pin_seen": False, "pin_refused": True, "pin_about": record.about()}
+        return self.change(root, **changed) if changed else record
 
     def forget_chat(self, root: str) -> None:
         """The title and the pin are the person's again. Kept: their own ⏱️, and that the Discord thread still has

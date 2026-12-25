@@ -10,8 +10,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .records import Record, Records, Written
 from .titles import MARKS, compose_title
@@ -56,7 +57,6 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
     their own, and the emoji stays while either holds.
     """
     from gateway.run import _gateway_runner_ref
-    from persistence.conversation.sessions import sanitize_title
 
     words = parse_args(raw_args)
     if words is None:
@@ -69,12 +69,34 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
         return "Chat titles are unavailable right now."
     lock = _locks.setdefault(f"session:{session_id}", asyncio.Lock())
     async with lock:
-        current = await store.aio.sessions.get_title(session_id) or ""
-        lineage = await asyncio.to_thread(conversation, store, session_id)
-        root = lineage[0]
-        if lineage[-1] != session_id:
-            records = None  # a middle piece of a conversation that goes on under another id
-        record = records.get(root) if records is not None else None
+        return await asyncio.to_thread(_mark, store, session_id, words, records)
+
+
+def _replace_title(store: Any, session_id: str, current: str, title: str) -> bool:
+    """Write the title as ``/title`` does, but only over the one that was read: a rename in between wins."""
+    from persistence.sqlite.conversation._store.titles import TITLE_SOURCE_USER, _set_session_title_in_transaction
+
+    holder = store.sessions._store.holder()
+
+    def write(conn: Any) -> bool:
+        row = conn.execute("SELECT title FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return row is not None and (row["title"] or "") == current and bool(_set_session_title_in_transaction(
+            holder, conn, session_id, title or None, source=TITLE_SOURCE_USER))
+
+    return holder._execute_write(write)
+
+
+def _mark(store: Any, session_id: str, words: list[str], records: Optional[Records]) -> str:
+    from persistence.conversation.sessions import sanitize_title
+
+    lineage = conversation(store, session_id)
+    root = lineage[0]
+    if lineage[-1] != session_id:
+        records = None  # a middle piece of a conversation that goes on under another id
+    # Session status changes the same title and record, so it waits until both are written.
+    with records.writing if records is not None else nullcontext():
+        current = store.sessions.get_title(session_id) or ""
+        record = records.notice(root, current) if records is not None else None
         if record and record.idle and not record.manual_wait:
             record = None  # switched off: what the title shows is the person's
         marks, status, base = (record or Record()).parts(current)
@@ -92,15 +114,17 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
         if new_title != current:
             try:
                 # Clearing every mark from a title that held only marks leaves the chat untitled.
-                if not await store.aio.sessions.set_title(session_id, new_title or None):
-                    return "Could not find this chat's session."
+                if not _replace_title(store, session_id, current, new_title):
+                    if store.sessions.get(session_id) is None:
+                        return "Could not find this chat's session."
+                    return "The chat was renamed at the same moment. Try again."
             except ValueError as exc:  # another chat holds the title, or the title is locked
                 return f"Could not change the chat title: {exc}"
             logger.info("hermes-thread-mark: session %s retitled %r -> %r", session_id, current, new_title)
         if records is not None:
             changed = {"manual_wait": "wait" in wanted} if {"wait", "clear"} & set(words) else {}
             # Also when only the ⏱️ stays that session status set: from now on it is not the person's.
-            if record and (record.written.title or record.auto_wait and "wait" not in wanted):
+            if record and not record.idle:
                 changed["written"] = Written(new_title, new_title, status, base)
             if changed:
                 records.change(root, **changed)
@@ -122,8 +146,27 @@ def register(ctx) -> None:
         finally:
             reset_hermes_home_override(token)
 
-    def enabled() -> bool:
+    def configs() -> tuple[dict, dict]:
+        from hermes_cli.config import load_config_readonly
+
+        return in_home(load_config_readonly, root), in_home(load_config_readonly)
+
+    def switched_on() -> bool:
         return in_home(lambda: ctx.get_config("session_status", False)) is True
+
+    def enabled(group: str = "") -> bool:
+        """Switched on, which only this profile's settings decide, and *group*, a Telegram group, is one of the
+        person's own. For a group both answers are of one moment: when the settings changed meanwhile, this asks
+        again."""
+        if not group:
+            return switched_on()
+        for _ in range(5):
+            before = configs()
+            listed = (before[0].get("telegram") or {}).get("free_response_chats") or ()
+            on = switched_on()
+            if configs() == before:
+                return on and group in {str(chat) for chat in listed}
+        return False  # they keep changing, so this group waits for the next pass
 
     data = Path(ctx.state.data_dir)
     # Off and never on: no file, no thread.
@@ -140,14 +183,8 @@ def register(ctx) -> None:
     if records is None:
         return
 
-    def telegram_groups() -> frozenset[str]:
-        from hermes_cli.config import load_config_readonly
-
-        telegram = in_home(load_config_readonly, root).get("telegram") or {}
-        return frozenset(str(chat) for chat in telegram.get("free_response_chats") or ())
-
     worker = Worker(home=home, root=root, records=records, enabled=enabled, jev_key=lambda: _jev_key(home),
-                    redact=lambda text: ctx.redact_text(text, force=True), telegram_groups=telegram_groups,
+                    redact=lambda text: ctx.redact_text(text, force=True),
                     discord_names=lambda: in_home(lambda: ctx.get_config("session_status_discord", True)) is True)
     ctx.on_unload(worker.stop.set)
     threading.Thread(target=worker.run, name="session-status", daemon=True).start()

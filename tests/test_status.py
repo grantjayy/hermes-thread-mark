@@ -33,11 +33,12 @@ class Chats:
         self.now, self.answers, self.asked, self.sent = NOW, dict(CALM), [], []
         self.store = _session_store(tmp_path, "chat", "Contract review")
         self.worker = self.worker_module.Worker(
-            home=self.home, root=self.home, records=self.records, enabled=lambda: self.on, jev_key=lambda: "key",
-            redact=lambda text: text, telegram_groups=lambda: frozenset({"-100"}), ask=self._ask,
+            home=self.home, root=self.home, records=self.records, enabled=self._enabled, jev_key=lambda: "key",
+            redact=lambda text: text, ask=self._ask,
             clock=lambda: self.now)
         self.reader = self.worker._read_only(self.home / "state.db")
         self.on, self.open, self.during_jev = True, {}, None
+        self.groups = {"-100"}
 
     def _ask(self, text, key):
         self.asked.append(text)
@@ -86,6 +87,9 @@ class Chats:
         self.pass_()
         return self.store.sessions.get_title(session_id)
 
+    def _enabled(self, group):
+        return self.on and (not group or group in self.groups)
+
     def pinned(self, session_id="chat"):
         return bool(self.reader.execute("SELECT pinned FROM sessions WHERE id = ?", (session_id,)).fetchone()[0])
 
@@ -112,7 +116,7 @@ def test_a_chat_moves_through_its_states(chats):
     chats.reply("✅ Sent and verified.")
     chats.turn("terminal", "completed")
     assert chats.title() == "✅ Contract review"
-    assert not chats.pinned()
+    assert chats.pinned()
 
 
 @pytest.mark.parametrize("reply, answers, status", [
@@ -121,7 +125,7 @@ def test_a_chat_moves_through_its_states(chats):
     ("**✋ Call the insurer** before 10 PM.", CALM, "✋"),
     ("Operation interrupted: waiting for model response (4.2s elapsed).", CALM, "⚠️"),
     ("Which one do you want?", {**CALM, "asks": 0.8}, "✋"),
-    ("I would pick the first.", {**CALM, "asks": 0.79}, "👀"),
+    ("I would pick the first.", {**CALM, "asks": 0.79}, "✅"),
     ("The build runs now.", {**CALM, "waiting": 0.5}, "⏳"),
 ])
 def test_status_of_a_reply(chats, reply, answers, status):
@@ -130,19 +134,795 @@ def test_status_of_a_reply(chats, reply, answers, status):
     assert chats.title() == f"{status} Contract review"
 
 
-def test_an_answer_stays_pinned_until_opened_or_a_day_old(chats):
+def test_a_finished_chat_is_pinned_until_the_person_unpins_it_or_goes_on(chats):
     chats.reply("The show rate is 41%.")
-    assert chats.title() == "👀 Contract review"
+    assert chats.title() == "✅ Contract review"
     assert chats.pinned()
-    chats.sql("UPDATE sessions SET last_read_at = ? WHERE id = 'chat'", chats.now + 1)
-    assert chats.title() == "👀 Contract review"
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.pass_()
     assert not chats.pinned()
     chats.reply("And 43% last week.")
     chats.pass_()
     assert chats.pinned()
-    chats.now += 86400
+    chats.turn("started")
     chats.pass_()
     assert not chats.pinned()
+
+
+@pytest.mark.parametrize("reply, status", [("✅ Sent.", "✅"), ("Approved?", "✋")])
+def test_reading_a_chat_or_time_passing_changes_nothing(chats, reply, status):
+    chats.reply(reply)
+    chats.pass_()
+    for days in (0, 1, 90, 400):
+        chats.now += days * 86400
+        chats.sql("UPDATE sessions SET last_read_at = ? WHERE id = 'chat'", chats.now + 1)
+        chats.pass_()
+        assert (chats.title(), chats.pinned()) == (f"{status} Contract review", True)
+    chats.off()
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("wait", ["mark", "watch", "reply"])
+def test_a_finished_chat_that_waits_on_someone_is_not_pinned(chats, plugin, monkeypatch, wait):  # noqa: F811
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    assert chats.pinned()
+    if wait == "mark":
+        asyncio.run(plugin.module.mark_session_title("wait", "chat", chats.records))
+    elif wait == "watch":
+        _watch(chats, "sms")
+    else:
+        chats.answers = {**CALM, "outside": 0.99}
+        chats.reply("✅ Sent. Sam must still sign.")
+    assert chats.title() == "⏱️✅ Contract review"
+    assert not chats.pinned()
+    chats.answers = CALM
+    chats.reply("Approved?")
+    chats.pass_()
+    assert chats.pinned()  # a question is pinned also while the chat waits
+
+
+@pytest.mark.parametrize("reply, status", [("✅ Sent.", "✅"), ("Approved?", "✋")])
+@pytest.mark.parametrize("theirs", [True, False])
+def test_a_low_chat_is_only_pinned_by_the_person(chats, plugin, monkeypatch, reply, status, theirs):  # noqa: F811
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    if theirs:
+        chats.store.sessions.set_pinned("chat", True)
+    chats.reply(reply)
+    chats.pass_()
+    assert chats.pinned()
+    asyncio.run(plugin.module.mark_session_title("low", "chat", chats.records))
+    assert chats.title() == f"🐌{status} Contract review"
+    assert chats.pinned() is theirs
+    asyncio.run(plugin.module.mark_session_title("low", "chat", chats.records))
+    chats.pass_()
+    assert chats.pinned()
+
+
+@pytest.fixture
+def mark(chats, plugin, monkeypatch):  # noqa: F811
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    return lambda words, session_id="chat": asyncio.run(
+        plugin.module.mark_session_title(words, session_id, chats.records))
+
+
+@pytest.mark.parametrize("theirs", [True, False])
+@pytest.mark.parametrize("compressed", [True, False])
+def test_an_archived_chat_is_unpinned_whoever_pinned_it(chats, theirs, compressed):
+    tip = "chat"
+    if theirs:
+        chats.store.sessions.set_pinned("chat", True)
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    if compressed:
+        _compress(chats)
+        tip = "tip"
+    assert chats.pinned(tip)
+    chats.store.sessions.set_archived(tip, True)
+    chats.pass_()
+    assert not chats.pinned(tip) and not chats.pinned("chat")
+    chats.store.sessions.set_archived(tip, False)
+    chats.off()
+    assert not chats.pinned(tip)
+
+
+def test_an_archived_earlier_piece_does_not_unpin_the_chat(chats):
+    chats.store.sessions.set_pinned("chat", True)
+    _compress(chats)
+    chats.sql("UPDATE sessions SET archived = 1 WHERE id = 'chat'")
+    chats.pass_()
+    assert chats.pinned("tip")
+
+
+def test_a_personal_pin_the_person_takes_off_stays_off(chats):
+    chats.store.sessions.set_pinned("chat", True)
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("✅ Sent again.")
+    chats.pass_()
+    assert chats.pinned()
+
+
+@pytest.mark.parametrize("seen", [True, False])
+@pytest.mark.parametrize("next_", ["prompt", "question"])
+def test_unpinning_a_finished_chat_does_not_hide_the_next_question(chats, seen, next_):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    if seen:
+        chats.pass_()
+        assert not chats.pinned()
+    if next_ == "prompt":
+        chats.open = {"chat": ["approval"]}
+    else:
+        chats.reply("Approved?")
+    assert chats.title() == "✋ Contract review"
+    assert chats.pinned()
+
+
+def test_a_wait_typed_into_the_title_is_the_persons(chats):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏱️✅ Bid")
+    assert chats.title() == "⏱️✅ Bid"
+    assert not chats.pinned()
+    chats.store.sessions.set_title("chat", "✅ Review ⏱️")
+    chats.pass_()
+    assert not chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat").endswith("Review ⏱️")
+
+
+@pytest.mark.parametrize("title, after, off", [
+    ("✋ Contract review #2", "⏳ Contract review #2", "Contract review #2"),
+    ("👀 Contract review #2", "⏳ Contract review #2", "Contract review #2"),
+    ("✅ Walkthrough", "⏳ ✅ Walkthrough", "✅ Walkthrough"),
+])
+def test_a_branch_made_before_its_parent_changed(chats, title, after, off):
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.add("branch", title)
+    chats.sql("UPDATE sessions SET parent_session_id = 'chat' WHERE id = 'branch'")
+    chats.reply("✅ Sent.")
+    chats.reply("⏳ Running.", "branch")
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == "✅ Contract review"
+    assert chats.store.sessions.get_title("branch").replace(" ", "") == after.replace(" ", "")
+    chats.off()
+    assert chats.store.sessions.get_title("branch") == off
+
+
+def test_a_status_that_could_not_be_written_is_not_ours_later(chats):
+    words = "X" * 98
+    chats.store.sessions.set_title("chat", words)
+    chats.add("other", f"✅ {words}")
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == words
+    chats.store.sessions.set_title("other", "Other")
+    chats.store.sessions.set_title("chat", f"✅ {words}")
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == f"✅ {words}"
+
+
+def test_a_title_of_only_marks_is_not_pinned_when_done(chats, mark):
+    chats.store.sessions.set_title("chat", None)
+    chats.reply("✅ Sent.")
+    mark("top")
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == "🔺"
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("before", ["", "⏳ "])
+def test_a_reply_that_comes_while_jev_answers_is_judged_first(chats, before):
+    if before:
+        chats.reply("⏳ Running.")
+        chats.pass_()
+    chats.reply("The show rate is 41%.")
+    chats.during_jev = lambda: chats.reply("Approved?")
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == before + "Contract review"
+    chats.during_jev = lambda: None
+    assert chats.title() == "✋ Contract review"
+
+
+def test_mark_while_the_status_changes(chats, plugin, mark, monkeypatch):  # noqa: F811
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.reply("✅ Sent.")
+    find, passes = plugin.module.conversation, iter([chats.pass_])
+
+    def meanwhile(*args):
+        for once in passes:
+            once()
+        return find(*args)
+
+    monkeypatch.setattr(plugin.module, "conversation", meanwhile)
+    mark("low")
+    assert chats.title() == "🐌✅ Contract review"
+    assert not chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "🐌 Contract review"
+
+
+@pytest.mark.parametrize("theirs", [True, False])
+def test_unarchiving_does_not_bring_the_pin_back_for_the_same_result(chats, theirs):
+    if theirs:
+        chats.store.sessions.set_pinned("chat", True)
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_archived("chat", True)
+    chats.pass_()
+    chats.store.sessions.set_archived("chat", False)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("Approved?")
+    chats.pass_()
+    assert chats.pinned()
+
+
+def test_a_pin_after_an_unpin_and_an_archive_is_the_persons(chats, mark):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.store.sessions.set_archived("chat", True)
+    chats.pass_()
+    chats.store.sessions.set_archived("chat", False)
+    chats.store.sessions.set_pinned("chat", True)
+    chats.pass_()
+    mark("low")
+    chats.pass_()
+    assert chats.pinned()
+    chats.off()
+    assert chats.pinned()
+
+
+@pytest.mark.parametrize("words", ["Contract review", "X" * 100])
+@pytest.mark.parametrize("prompt", [True, False])
+def test_an_unpin_from_before_the_upgrade_holds_while_nothing_changed(chats, words, prompt):
+    chats.store.sessions.set_title("chat", words)
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    if prompt and len(words) < 99:  # the earlier record of a longer title does not tell that it was a prompt
+        chats.open = {"chat": ["approval"]}
+        chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.records.change("chat", pin_about="", pin_seen=False)  # as the earlier version left it
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_archiving_before_a_pass_dismisses_the_result(chats, pinned):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.records.change("chat", pinned=False, pin_seen=False, pin_about="")  # as the earlier version left it
+    chats.store.sessions.set_pinned("chat", pinned)
+    chats.store.sessions.set_archived("chat", True)
+    chats.pass_()
+    chats.store.sessions.set_archived("chat", False)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+
+
+def test_an_unpin_is_noted_also_when_the_title_cannot_be_written(chats, mark, monkeypatch):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.reply("Approved?")
+    holder = chats.store.sessions._store.holder()
+    write = type(holder)._execute_write
+
+    def refuse(self, *args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(type(holder), "_execute_write", refuse)
+    chats.pass_()
+    monkeypatch.setattr(type(holder), "_execute_write", write)
+    chats.store.sessions.set_pinned("chat", True)
+    chats.pass_()
+    mark("low")
+    chats.pass_()
+    assert chats.pinned()
+    chats.off()
+    assert chats.pinned()
+
+
+@pytest.mark.parametrize("then", ["pass", "mark", "off"])
+@pytest.mark.parametrize("seen", ["no reply", "answer", "wait that ended"])
+def test_a_typed_wait_is_noted_before_anything_is_written(chats, mark, seen, then):
+    if seen == "wait that ended":
+        chats.store.sessions.set_title("chat", "⏱️ Contract review")
+    if seen != "no reply":
+        chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.pass_()
+    status = "" if seen == "no reply" else "✅"
+    chats.store.sessions.set_title("chat", f"⏱️{status} Contract review")
+    if then == "mark":
+        mark("top")
+    if then != "off":
+        chats.reply("✅ Sent again.")
+        top = "🔺" if then == "mark" else ""
+        assert chats.title() == f"{top}⏱️✅ Contract review"
+        assert not chats.pinned()
+        chats.store.sessions.set_title("chat", f"{top}✅ Contract review")
+        mark("repeat")
+        assert chats.title() == f"{top}✅ Contract review".replace("✅", "🔁✅")
+        assert chats.pinned()
+        chats.off()
+        assert chats.store.sessions.get_title("chat") == f"{top}🔁 Contract review"
+    else:
+        chats.off()
+        assert chats.store.sessions.get_title("chat") == "⏱️ Contract review"
+
+
+def test_a_rename_during_mark_wins(chats, plugin, mark, monkeypatch):  # noqa: F811
+    write = plugin.module._replace_title
+
+    def late(*args):
+        chats.store.sessions.set_title("chat", "New words")
+        return write(*args)
+
+    monkeypatch.setattr(plugin.module, "_replace_title", late)
+    assert "Try again" in mark("low")
+    assert chats.store.sessions.get_title("chat") == "New words"
+
+
+def test_an_unpinned_prompt_from_before_the_upgrade_holds_without_a_reply(chats):
+    chats.open = {"chat": ["approval"]}
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.records.change("chat", pin_about="", pin_seen=False)  # as the earlier version left it
+    chats.pass_()
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == "✋ Contract review"
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_status_typed_after_the_title_was_cleared_is_theirs(chats, mark, marked):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", None)
+    chats.pass_()
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "✅ My list")
+    if marked:
+        mark("top")
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.off()
+    assert chats.store.sessions.get_title("chat").replace(" ", "") == ("🔺" if marked else "") + "✅Mylist"
+
+
+def test_a_title_that_compression_has_not_moved_yet_is_not_cleared(chats):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    _compress(chats)
+    chats.sql("UPDATE sessions SET title = NULL WHERE id = 'tip'")
+    chats.sql("UPDATE sessions SET title = '✅ Contract review' WHERE id = 'chat'")
+    chats.pass_()
+    chats.sql("UPDATE sessions SET title = NULL WHERE id = 'chat'")
+    chats.sql("UPDATE sessions SET title = '✅ Contract review' WHERE id = 'tip'")
+    chats.reply("Approved?", "tip")
+    assert chats.title("tip") == "✋ Contract review"
+    chats.off()
+    assert chats.store.sessions.get_title("tip") == "Contract review"
+
+
+def test_an_unpin_of_a_hidden_chat_is_noted(chats):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.sql("UPDATE sessions SET hidden = 1, pinned = 0 WHERE id = 'chat'")
+    chats.pass_()
+    chats.sql("UPDATE sessions SET hidden = 0, pinned = 1 WHERE id = 'chat'")
+    chats.reply("⏳ Running.")
+    chats.pass_()
+    assert chats.pinned()
+    chats.off()
+    assert chats.pinned()
+
+
+def test_a_wait_typed_before_the_first_reply_can_be_taken_out(chats):
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏱️ Contract review")
+    chats.pass_()
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == "⏱️ Contract review"
+    chats.store.sessions.set_title("chat", "Contract review")
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == "Contract review"
+    chats.reply("✅ Sent.")
+    assert chats.title() == "✅ Contract review"
+    assert chats.pinned()
+
+
+def test_unpinning_a_prompt_of_an_untitled_chat_does_not_hide_the_next_one(chats):
+    chats.store.sessions.set_title("chat", None)
+    chats.open = {"chat": ["approval"]}
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.open = {}
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.open = {"chat": ["approval"]}
+    chats.pass_()
+    assert chats.pinned()
+    assert chats.asked == []
+
+
+@pytest.mark.parametrize("first, then", [("Contract review", None), (None, "Contract review")])
+def test_an_unpinned_prompt_holds_when_only_the_title_changes(chats, first, then):
+    chats.store.sessions.set_title("chat", first)
+    chats.reply("✅ Sent.")
+    chats.open = {"chat": ["approval"]}
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.store.sessions.set_title("chat", then)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_wait_in_a_new_title_is_theirs_after_an_old_one_was_cleared(chats, mark, marked):
+    chats.store.sessions.set_title("chat", "⏱️ Contract review")
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", None)
+    chats.pass_()
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏱️ Mine")
+    if marked:
+        mark("top")
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == ("🔺" if marked else "") + "⏱️ Mine"
+
+
+@pytest.mark.parametrize("moment", ["key", "redact"])
+def test_nothing_is_sent_once_the_title_is_cleared(chats, moment):
+    def clear(value):
+        chats.store.sessions.set_title("chat", None)
+        return value
+
+    chats.reply("The show rate is 41%.")
+    if moment == "key":
+        chats.worker.jev_key = lambda: clear("key")
+    else:
+        chats.worker.redact = clear
+    chats.pass_()
+    assert chats.asked == []
+
+
+def test_nothing_is_sent_for_a_title_of_only_marks(chats, mark):
+    chats.store.sessions.set_title("chat", None)
+    chats.reply("The show rate is 41%.")
+    chats.open = {"chat": ["approval"]}
+    chats.pass_()
+    mark("top")
+    chats.pass_()
+    assert chats.asked == []
+    chats.store.sessions.set_title("chat", "🔺 Contract review")
+    chats.pass_()
+    assert len(chats.asked) == 1
+
+
+def test_an_unpin_of_a_personal_pin_on_an_untitled_chat_holds_when_a_title_comes(chats):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", None)
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", True)
+    chats.pass_()
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "Files")
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("Approved?")
+    chats.pass_()
+    assert chats.pinned()
+
+
+def test_a_wait_in_a_new_title_is_theirs_also_when_nothing_else_is_known(chats):
+    chats.turn("terminal", "interrupted")
+    chats.pass_()
+    chats.records.change("chat", pin_about="", known=False)  # as the earlier version left it
+    assert chats.store.sessions.get_title("chat") == "⚠️ Contract review"
+    chats.store.sessions.set_title("chat", None)
+    chats.pass_()
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏱️ Mine")
+    chats.reply("✅ Sent.")
+    chats.turn("terminal", "completed")
+    chats.pass_()
+    assert not chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "⏱️ Mine"
+
+
+@pytest.mark.parametrize("never", [True, False])
+def test_an_unpin_on_an_untitled_chat_is_about_its_newest_reply(chats, never):
+    if never:
+        chats.store.sessions.set_title("chat", None)
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", None)
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", True)
+    chats.pass_()
+    chats.reply("✅ Filed.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "Files")
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("✅ Filed again.")
+    chats.pass_()
+    assert chats.pinned()
+    assert chats.asked == []
+
+
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("moment", ["settings", "reply"])
+@pytest.mark.parametrize("change", ["archived = 1", "hidden = 1", "title = NULL", "chat_id = '-200'", "undo", "stop"])
+def test_nothing_is_sent_for_a_chat_that_changes_during_the_last_checks(chats, monkeypatch, group, moment, change):
+    if group:
+        chats.sql("UPDATE sessions SET source = 'telegram', chat_type = 'group', chat_id = '-100' WHERE id = 'chat'")
+    elif change == "chat_id = '-200'":
+        change = "source = 'telegram', chat_type = 'group', chat_id = '-200'"
+    chats.reply("The show rate is 41%.")
+    armed, enabled, last_reply = [], chats.worker.enabled, chats.worker._last_reply
+
+    def happens(at):
+        if armed and at == moment:
+            if change == "stop":
+                chats.worker.stop.set()
+            else:
+                chats.sql("UPDATE messages SET active = 0" if change == "undo" else
+                          f"UPDATE sessions SET {change} WHERE id = 'chat'")
+
+    monkeypatch.setattr(chats.worker, "enabled", lambda *args: (enabled(*args), happens("settings"))[0])
+    monkeypatch.setattr(chats.worker, "_last_reply", lambda *args: happens("reply") or last_reply(*args))
+    chats.worker.redact = lambda text: armed.append(1) or text
+    chats.pass_()
+    assert armed
+    assert chats.asked == [] or (moment, change) == ("reply", "stop")  # the request is already on its way
+
+
+@pytest.mark.parametrize("moment", ["last checks", "own request", "other request"])
+def test_a_group_taken_off_the_list_is_left_alone_at_once(chats, moment):
+    chats.add("group", "Family", source="telegram")
+    chats.sql("UPDATE sessions SET chat_type = 'group', chat_id = '-100' WHERE id = 'group'")
+    if moment == "other request":
+        chats.reply("The show rate is 41%.")
+        chats.reply("✅ Sent.", "group")
+    else:
+        chats.reply("The show rate is 41%.", "group")
+    if moment == "last checks":
+        chats.worker.redact = lambda text: chats.groups.clear() or text
+    else:
+        chats.during_jev = chats.groups.clear
+    chats.pass_()
+    chats.pass_()
+    assert not chats.groups
+    assert len(chats.asked) == (moment != "last checks")
+    assert (chats.store.sessions.get_title("group"), chats.pinned("group")) == ("Family", False)
+
+
+@pytest.mark.parametrize("moment", ["own request", "settings after it"])
+def test_a_group_that_moves_after_its_request_is_left_alone(chats, moment):
+    chats.sql("UPDATE sessions SET source = 'telegram', chat_type = 'group', chat_id = '-100' WHERE id = 'chat'")
+    chats.reply("The show rate is 41%.")
+    enabled = chats.worker.enabled
+
+    def move():
+        chats.sql("UPDATE sessions SET chat_id = '-200' WHERE id = 'chat'")
+
+    if moment == "own request":
+        chats.during_jev = move
+    else:
+        chats.worker.enabled = lambda *args: (enabled(*args), chats.asked and move())[0]
+    chats.pass_()
+    chats.pass_()
+    assert len(chats.asked) == 1
+    assert (chats.store.sessions.get_title("chat"), chats.pinned()) == ("Contract review", False)
+
+
+def test_an_unpin_is_noted_also_when_the_pass_stops_for_a_newer_reply(chats, mark):
+    chats.reply("The show rate is 41%.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.reply("Progress report.")
+    late = iter(["⏳ Running."])
+    chats.during_jev = lambda: [chats.reply(text) for text in late]
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", True)
+    chats.pass_()
+    mark("low")
+    chats.pass_()
+    assert chats.pinned()
+    chats.off()
+    assert chats.pinned()
+
+
+@pytest.mark.parametrize("between", ["Quarterly review", "X" * 100])
+def test_a_status_the_person_types_after_ours_is_gone_is_theirs(chats, between):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    if len(between) < 100:
+        chats.turn("started")
+        chats.pass_()
+        chats.answers = RuntimeError("down")
+        chats.turn("terminal", "completed")
+        chats.reply("The show rate is 41%.")
+    chats.store.sessions.set_title("chat", between)
+    chats.pass_()
+    chats.pass_()
+    chats.answers = CALM
+    chats.store.sessions.set_title("chat", "✅ My list")
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "✅ My list"
+
+
+def test_a_typed_wait_can_be_taken_out_after_the_words_changed(chats):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    for title in ("⏱️✅ Contract review", "⏱️✅ Bid"):
+        chats.store.sessions.set_title("chat", title)
+        chats.pass_()
+        assert chats.title() == title
+    chats.store.sessions.set_title("chat", "Bid")
+    assert chats.title() == "✅ Bid"
+    chats.pass_()
+    assert chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "Bid"
+
+
+def _earlier_version(chats, **values):
+    """The record and title that the version with 👀 left behind."""
+    old = chats.worker_module.Written("👀 Contract review", "👀 Contract review", "👀", "Contract review")
+    chats.records.change("chat", written=old, pin_seen=False, pin_about="", **values)
+    chats.sql("UPDATE sessions SET title = '👀 Contract review', pinned = ? WHERE id = 'chat'",
+              int(values.get("pinned", False)))
+
+
+@pytest.mark.parametrize("next_", ["nothing", "prompt", "question"])
+def test_an_unpin_from_before_the_upgrade_only_counts_for_that_answer(chats, next_):
+    chats.reply("The show rate is 41%.")
+    chats.pass_()
+    _earlier_version(chats, pinned=False, pin_refused=True)
+    if next_ == "prompt":
+        chats.open = {"chat": ["approval"]}
+    elif next_ == "question":
+        chats.reply("Approved?")
+    chats.pass_()
+    assert chats.pinned() is (next_ != "nothing")
+
+
+@pytest.mark.parametrize("name", ["⚠️ Contract review", "✅ Contract review", "Contract review notes"])
+def test_a_name_given_to_a_branch_stays(chats, name):
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.add("branch", name)
+    chats.sql("UPDATE sessions SET parent_session_id = 'chat' WHERE id = 'branch'")
+    chats.reply("⏳ Running.", "branch")
+    chats.pass_()
+    chats.reply("Approved?", "branch")
+    chats.pass_()
+    chats.off()
+    assert chats.store.sessions.get_title("branch") == name
+
+
+def test_a_write_that_hermes_refused_is_not_ours_later(chats, monkeypatch):
+    chats.reply("✅ Sent.")
+    holder = chats.store.sessions._store.holder()
+    write = type(holder)._execute_write
+
+    def refuse(self, *args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(type(holder), "_execute_write", refuse)
+    chats.pass_()
+    monkeypatch.setattr(type(holder), "_execute_write", write)
+    chats.store.sessions.set_title("chat", "✅ Contract review")
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "✅ Contract review"
+
+
+@pytest.mark.parametrize("between", [True, False])
+def test_a_wait_typed_in_and_taken_out_again(chats, between):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏱️✅ Contract review")
+    chats.pass_()
+    if between:
+        chats.reply("Approved?")
+        assert chats.title() == "⏱️✋ Contract review"
+        chats.reply("✅ Sent again.")
+        assert chats.title() == "⏱️✅ Contract review"
+    assert not chats.pinned()
+    chats.store.sessions.set_title("chat", "✅ Contract review")
+    chats.pass_()
+    assert chats.title() == "✅ Contract review"
+    assert chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "Contract review"
+
+
+def test_the_worker_waits_until_mark_has_written_the_title_and_the_record(chats, plugin, mark,  # noqa: F811
+                                                                          monkeypatch):
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.reply("✅ Sent.")
+    write, started = plugin.module._replace_title, []
+
+    def paused(*args):
+        done = write(*args)
+        if not started:  # the worker comes between the title and the record
+            started.append(threading.Thread(target=chats.pass_))
+            started[0].start()
+            started[0].join(0.5)
+        return done
+
+    monkeypatch.setattr(plugin.module, "_replace_title", paused)
+    mark("low")
+    started[0].join(10)
+    chats.pass_()
+    assert chats.title() == "🐌✅ Contract review"
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "🐌 Contract review"
+
+
+@pytest.mark.parametrize("theirs", [True, False])
+@pytest.mark.parametrize("end", ["on", "off"])
+def test_an_eyes_status_of_an_earlier_version_becomes_done(chats, theirs, end):
+    chats.reply("The show rate is 41%.")
+    chats.pass_()
+    old = chats.worker_module.Written("👀 Contract review", "👀 Contract review", "👀", "Contract review")
+    chats.records.change("chat", written=old, pinned=not theirs)
+    chats.sql("UPDATE sessions SET title = '👀 Contract review', pinned = 1 WHERE id = 'chat'")
+    if end == "on":
+        assert chats.title() == "✅ Contract review"
+        assert chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "Contract review"
+    assert chats.pinned() is theirs
+    assert len(chats.asked) == 1  # Jev is not asked again
 
 
 def test_the_persons_own_pins_are_theirs(chats):
@@ -213,11 +993,12 @@ def test_text_the_person_cannot_see_is_never_read(chats, columns):
 
 
 def test_undoing_the_last_exchange_brings_back_the_status_before_it(chats):
-    chats.reply("✅ Done.")
+    chats.reply("⏳ Running.")
     question = chats.reply("Approved?")
     assert chats.title() == "✋ Contract review"
+    assert chats.pinned()
     chats.sql("UPDATE messages SET active = 0 WHERE id = ?", question)
-    assert chats.title() == "✅ Contract review"
+    assert chats.title() == "⏳ Contract review"
     assert not chats.pinned()
 
 
@@ -361,8 +1142,8 @@ def test_two_sessions_that_continue_the_same_parent_are_one_conversation(chats, 
     assert chats.title("tip") == "✋ Contract review"
     assert chats.store.sessions.get_title("piece") is None
     chats.open = {}
-    chats.reply("✅ Done.", "tip")
-    assert chats.title("tip") == "✅ Contract review"
+    chats.reply("⏳ Running.", "tip")
+    assert chats.title("tip") == "⏳ Contract review"
     assert not chats.pinned("tip")
     chats.store.sessions.set_pinned("tip", True)
     chats.pass_()
@@ -401,7 +1182,7 @@ def test_after_compression_a_new_pin_of_the_person_is_theirs(chats):
     chats.reply("Approved?")
     chats.pass_()
     _compress(chats)
-    chats.reply("✅ Done.", "tip")
+    chats.reply("⏳ Running.", "tip")
     chats.pass_()
     assert not chats.pinned("tip")
     chats.store.sessions.set_pinned("tip", True)
@@ -444,10 +1225,10 @@ def test_a_reply_with_a_clear_status_and_no_wait_is_not_sent_to_jev(chats):
     assert chats.asked == []
 
 
-def test_jev_down_shows_an_answer_to_read_and_asks_again_later(chats):
+def test_jev_down_shows_no_status_and_asks_again_later(chats):
     chats.answers = RuntimeError("down")
     chats.reply("Which one do you want?")
-    assert chats.title() == "👀 Contract review"
+    assert chats.title() == "Contract review"
     chats.pass_()
     assert len(chats.asked) == 1
     chats.now += 60
@@ -725,8 +1506,8 @@ def discord_chat(chats, monkeypatch):
         old.stop.set()
         chats.records = type(chats.records)(chats.tmp_path / "data")
         chats.worker = chats.worker_module.Worker(
-            home=chats.home, root=chats.home, records=chats.records, enabled=lambda: chats.on, jev_key=lambda: "key",
-            redact=lambda text: text, telegram_groups=lambda: frozenset(), ask=chats._ask, clock=lambda: chats.now,
+            home=chats.home, root=chats.home, records=chats.records, enabled=chats._enabled, jev_key=lambda: "key",
+            redact=lambda text: text, ask=chats._ask, clock=lambda: chats.now,
             discord_names=old.discord_names)
         return old
 
@@ -775,7 +1556,7 @@ def test_a_long_title_reaches_discord_whole(chats, discord_chat):
 
 
 def test_the_longest_title_is_only_cut_when_discord_refuses_it(chats, discord_chat):
-    title = "👀 " + "x" * 93 + " 2026"
+    title = "✅ x🍕" + "x" * 91 + " 2026"  # 100 characters, and one more as Discord may count them
     chats.store.sessions.set_title("thread", title[2:])
     chats.reply("The show rate is 41%.", "thread")
     discord_chat.settle()
@@ -1380,7 +2161,7 @@ def test_any_order_of_discord_events_leaves_the_name_a_person_gave(chats, plugin
         discord_chat.settle(chats.off)
     assert [chats.store.sessions.get_title(t.tip) for t in talks] == [title(t) for t in talks]
     if thread.ours:
-        assert not any(status in thread.name for status in ("✋", "⏳", "👀", "✅"))
+        assert not any(status in thread.name for status in ("✋", "⏳", "✅"))
         assert owner(thread.name) is not None
     else:
         assert thread.name == theirs
@@ -1452,6 +2233,82 @@ def test_switched_on_it_runs_until_the_plugin_is_unloaded(plugin):  # noqa: F811
     assert workers() == []
 
 
+@pytest.mark.parametrize("change", ["off", "unlisted"])
+def test_the_settings_are_read_as_they_are_at_one_moment(plugin, monkeypatch, change):  # noqa: F811
+    """They change right before each of the reads that one answer takes, through the settings file itself."""
+    import hermes_cli.config
+    import hermes_cli.plugins
+    import yaml
+
+    def write(on=True, groups=("-100",)):
+        entry = {"hermes-thread-mark": {"settings": {"session_status": on}}}
+        plugins = {"enabled": ["hermes-thread-mark"], "entries": entry}
+        (plugin.manager.owner_home / "config.yaml").write_text(
+            yaml.safe_dump({"plugins": plugins, "telegram": {"free_response_chats": list(groups)}}))
+
+    write()
+    hermes_cli.plugins.discover_plugins(force=True)
+    (thread,) = [t for t in threading.enumerate() if t.name == "session-status"]
+    worker, load, reads, change_at = thread._target.__self__, hermes_cli.config.load_config_readonly, count(1), None
+
+    def load_and_change():
+        if threading.current_thread() is not thread and next(reads) == change_at:
+            write(on=change != "off", groups=() if change == "unlisted" else ("-100",))
+        return load()
+
+    monkeypatch.setattr(hermes_cli.config, "load_config_readonly", load_and_change)
+    monkeypatch.setattr(hermes_cli.plugins, "load_config_readonly", load_and_change)
+    assert (worker.enabled(""), worker.enabled("-100"), worker.enabled("-200")) == (True, True, False)
+    reads = count(1)
+    worker.enabled("-100")
+    total = next(reads) - 1
+    assert total > 2
+    for change_at in range(1, total + 1):
+        write()
+        assert load()["telegram"]["free_response_chats"] == ["-100"]
+        reads = count(1)
+        assert not worker.enabled("-100"), change_at
+    worker.stop.set()
+    thread.join(timeout=10)
+
+
+def test_only_the_profiles_own_settings_switch_it_off(tmp_path, monkeypatch):
+    """The default profile's file can be missing, also for a moment. Off would forget what the person unpinned."""
+    import hermes_cli.config
+    import yaml
+    from hermes_cli.plugins import discover_plugins
+    from test_mark import FILES, PACKAGE
+
+    root = tmp_path / ".hermes"
+    home = root / "profiles" / "case"
+    target = home / "plugins" / "hermes-thread-mark"
+    target.mkdir(parents=True)
+    for name in FILES:
+        (target / name).write_bytes((PACKAGE / name).read_bytes())
+    entry = {"hermes-thread-mark": {"settings": {"session_status": True}}}
+    (home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["hermes-thread-mark"], "entries": entry}}))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    discover_plugins(force=True)
+    (thread,) = [t for t in threading.enumerate() if t.name == "session-status"]
+    worker, load = thread._target.__self__, hermes_cli.config.load_config_readonly
+    assert worker.root == root.resolve()
+    assert (worker.enabled(""), worker.enabled("-100")) == (True, False)
+
+    (root / "config.yaml").write_text(yaml.safe_dump({"telegram": {"free_response_chats": ["-100"]}}))
+    assert (worker.enabled(""), worker.enabled("-100")) == (True, True)
+    changes = count(1)
+
+    def load_and_change():
+        (root / "config.yaml").write_text(yaml.safe_dump({"telegram": {"free_response_chats": ["-100"]}, "n": next(changes)}))
+        return load()
+
+    monkeypatch.setattr(hermes_cli.config, "load_config_readonly", load_and_change)
+    assert (worker.enabled(""), worker.enabled("-100")) == (True, False)  # a group waits while they keep changing
+    worker.stop.set()
+    thread.join(timeout=10)
+
+
 def test_the_gateway_still_has_what_the_worker_reads():
     import inspect
 
@@ -1474,15 +2331,18 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
 
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
     pick = random.Random(seed)
+    # Each run uses a few kinds of events, so that these meet each other often enough to matter.
+    kinds = pick.sample([("turn", "stop"), ("ask",), ("rename",), ("rename", "edit"), ("mark",), ("pin", "pin"),
+                         ("pin", "late"), ("compress",), ("watch",), ("off", "on"), ("reload",), ("day",),
+                         ("archive",), ("type wait", "edit"), ("late",), ("clear", "rename"), ("hide", "pin")], 4)
     # What the person set: the words, their marks, and whether they pinned it.
     words, marks, theirs, tip, count = "Contract review", set(), False, "chat", 0
 
     def split():
-        return (chats.records.get("chat") or chats.worker_module.Record()).parts(chats.store.sessions.get_title(tip))
+        return (chats.records.get("chat") or chats.worker_module.Record()).parts((chats.store.sessions.get_title(tip) or ""))
 
     for _ in range(60):
-        event = pick.choice(["reply", "reply", "turn", "stop", "ask", "rename", "edit", "mark", "pin", "compress",
-                             "watch", "off", "on", "reload", "day", "pass", "pass", "pass"])
+        event = pick.choice(["reply", "pass", "pass", *(e for kind in kinds for e in kind)])
         if event == "reply":
             chats.answers = {name: pick.random() for name in CALM}
             chats.reply(pick.choice(["✅ Done.", "Approved?", "Which one?", "⏳ Running.", "[SILENT]"]), tip)
@@ -1494,19 +2354,23 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             chats.open = {} if chats.open else {"chat": ["approval"]}
         elif event == "rename":
             count += 1
-            words, marks = f"Lease {count}", set()
+            # While ✅ is ours, a name with a ✅ in front is an edit of the words behind it.
+            ours = "✅" in (chats.records.get("chat") or chats.worker_module.Record()).written.title
+            words, marks = pick.choice([f"Lease {count}", f"Lease {count}" if ours else f"✅ Lease {count}",
+                                        f"Lease {count} ".ljust(100, "x")]), set()
             chats.store.sessions.set_title(tip, words)
             chats.records.change("chat", manual_wait=False, found_wait=False)
         elif event == "edit":  # the words behind the emoji, as the apps' rename box offers them
-            title = chats.store.sessions.get_title(tip)
-            if title.endswith(words):
+            title = (chats.store.sessions.get_title(tip) or "")
+            if words and title.endswith(words):
                 count += 1
                 chats.store.sessions.set_title(tip, title.removesuffix(words) + f"Edited {count}")
                 words = f"Edited {count}"
         elif event == "mark":
             mark = pick.choice(["top", "low", "wait", "clear"])
-            asyncio.run(plugin.module.mark_session_title(mark, tip, chats.records))
-            marks = set() if mark == "clear" else marks ^ {mark}
+            answer = asyncio.run(plugin.module.mark_session_title(mark, tip, chats.records))
+            if not answer.startswith("Could not"):  # no room for it in the title
+                marks = set() if mark == "clear" else marks ^ {mark}
         elif event == "pin":
             now = chats.pinned(tip)
             chats.store.sessions.set_pinned(tip, not now)
@@ -1526,20 +2390,56 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             chats.records.close()
             chats.records = type(chats.records)(chats.tmp_path / "data")
             chats.worker.records = chats.records
-        elif event == "day":
+        elif event == "day":  # and they read the chat
             chats.now += 90_000
+            chats.sql("UPDATE sessions SET last_read_at = ? WHERE id = ?", chats.now, tip)
+        elif event == "clear":  # the title, until the next one
+            words, marks = "", set()
+            chats.store.sessions.set_title(tip, None)
+            chats.pass_() if chats.on else None  # a new name within one pass looks like an edit of the old one
+        elif event == "hide":  # and unpin; a pin shows the chat again
+            chats.sql("UPDATE sessions SET hidden = 1, pinned = 0 WHERE id = ?", tip)
+            theirs = False
+            chats.pass_() if chats.on else None
+            chats.sql("UPDATE sessions SET hidden = 0 WHERE id = ?", tip)
+        elif event == "late":  # the pass stops, because a newer reply comes while Jev answers
+            chats.reply("Progress report.", tip)
+            late = iter(["⏳ Running."])
+            chats.during_jev = lambda late=late, tip=tip: [chats.reply(text, tip) for text in late]
+        elif event == "type wait" and not (chats.records.get("chat") or chats.worker_module.Record()).idle:
+            chats.pass_() if chats.on else None  # new words and a ⏱️ between two passes look like an edit of the words
+            title = (chats.store.sessions.get_title(tip) or "")
+            if chats.on and words and "⏱️" not in title and len(title) < 97:  # one that is there before the first pass counts as automatic
+                front = next((i for i, c in enumerate(title) if c not in "🔺🐌"), len(title))
+                gap = " " if title[front:front + 1].isalpha() else ""
+                chats.store.sessions.set_title(tip, f"{title[:front]}⏱️{gap}{title[front:]}")
+                marks = marks | {"wait"}
+        elif event == "archive" and chats.on:
+            chats.store.sessions.set_archived(tip, True)
+            chats.pass_()
+            assert not chats.pinned(tip)
+            chats.store.sessions.set_archived(tip, False)
+            theirs = False
         if event == "pass" and chats.on:
             chats.pass_()
-            title, (_, _, base) = chats.store.sessions.get_title(tip), split()
+            chats.pass_()  # the first one stops when a newer reply comes meanwhile
+            title, (_, _, base) = (chats.store.sessions.get_title(tip) or ""), split()
             assert base == words, (event, title)
-            assert sum(title.count(s) for s in ("✋", "⏳", "👀", "✅", "⚠️")) <= 1, title
+            front = title.removesuffix(words)
+            assert sum(front.count(s) for s in ("✋", "⏳", "✅", "⚠️")) <= 1, title
+            if len(words) in (0, 100):
+                pass  # no room to show what the pin is for
+            elif "🐌" in front or not ("✋" in front or "✅" in front and "⏱️" not in front):
+                assert chats.pinned(tip) == theirs, title
+            else:
+                assert chats.pinned(tip) or chats.records.get("chat").pin_refused, title
             before = chats.records.all()
             chats.pass_()
-            assert (chats.store.sessions.get_title(tip), chats.records.all()) == (title, before)
+            assert ((chats.store.sessions.get_title(tip) or ""), chats.records.all()) == (title, before)
         if theirs:
             assert chats.pinned(tip), event
     chats.off()
     emoji = {"top": "🔺", "low": "🐌", "wait": "⏱️"}
     prefix = "".join(emoji[m] for m in ("top", "low", "wait") if m in marks)
-    assert chats.store.sessions.get_title(tip) == f"{prefix} {words}".strip()
+    assert (chats.store.sessions.get_title(tip) or "").replace(" ", "") == f"{prefix}{words}".replace(" ", "")
     assert chats.pinned(tip) == theirs

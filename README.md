@@ -53,13 +53,12 @@ Session status puts one emoji behind your marks, for example `⏱️✋ Contract
 
 - ✋ needs you: a question, a decision, a step for you or an open approval prompt
 - ⏳ the agent works on your message, or its own work still runs
-- 👀 an answer to read
-- ✅ done
+- ✅ finished: an answer or a result, with nothing left for you to do
 - ⚠️ the turn stopped or failed
 
 ⏱️ also appears by itself while the chat waits on a person or company outside, and leaves when that ends. A ⏱️ you set with `/mark wait` stays until you remove it.
 
-✋ chats are pinned until they stop needing you, 👀 chats until you open them or a day passes. A pin you set, and a chat you unpin, stay as you left them. Discord threads get the same name as the chat, except while the agent works on your message, because every rename leaves a line in the thread. A thread that a person named keeps that name, and so do archived threads. A thread is renamed at most twice in ten minutes, which is Discord's limit, so its name can lag behind the chat. Set `session_status_discord: false` to leave Discord names out.
+✋ chats are pinned until they stop needing you, and ✅ chats until you archive or unpin them or the work goes on, but not while they have a ⏱️. Reading a chat changes neither its emoji nor its pin. A 🐌 chat is never pinned. A pin you set, and a chat you unpin, stay as you left them. Archiving a chat unpins it, also when you pinned it yourself, because Hermes keeps a pinned chat in the list. Discord threads get the same name as the chat, except while the agent works on your message, because every rename leaves a line in the thread. A thread that a person named keeps that name, and so do archived threads. A thread is renamed at most twice in ten minutes, which is Discord's limit, so its name can lag behind the chat. Set `session_status_discord: false` to leave Discord names out.
 
 **Privacy:** most states come from the reply's own markers. Replies without one, and replies that may describe an outside wait, are sent to [TypeSafe](https://typesafe.ai) after Hermes redacts credentials. See the [reference](docs/reference.md#session-status).
 
