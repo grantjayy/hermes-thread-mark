@@ -11,6 +11,8 @@ MARKS: dict[str, str] = {"top": "🔺", "low": "🐌", "wait": "⏱️", "repeat
 _VARIANTS: dict[str, str] = {**{emoji: key for key, emoji in MARKS.items()}, "⏱": "wait"}
 
 NEEDS_YOU, WAITING, DONE, STOPPED = "✋", "⏳", "✅", "⚠️"
+# Every status a title can carry; an earlier version also wrote 👀.
+STATUSES = (NEEDS_YOU, WAITING, DONE, STOPPED, "👀")
 
 
 def split_title(title: str, ours: Collection[str] = ()) -> tuple[list[str], str, str]:

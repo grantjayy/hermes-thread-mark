@@ -34,6 +34,9 @@ class Record:
     # This plugin pinned the chat; ``pin_refused``: the person then unpinned it.
     pinned: bool = False
     pin_refused: bool = False
+    # What the last pass saw: whether the chat had a pin, anybody's, and the status and reply it was about.
+    pin_seen: bool = False
+    pin_about: str = ""
     # The last visible reply and what Jev said about it.
     reply_at: float = 0.0
     marked: str = ""

@@ -69,12 +69,16 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
         return "Chat titles are unavailable right now."
     lock = _locks.setdefault(f"session:{session_id}", asyncio.Lock())
     async with lock:
-        current = await store.aio.sessions.get_title(session_id) or ""
         lineage = await asyncio.to_thread(conversation, store, session_id)
         root = lineage[0]
         if lineage[-1] != session_id:
             records = None  # a middle piece of a conversation that goes on under another id
-        record = records.get(root) if records is not None else None
+        # The worker can change the title at any moment. Read it and what is known about it as one pair.
+        current, seen = "", None
+        while seen != current:
+            current = await store.aio.sessions.get_title(session_id) or ""
+            record = records.get(root) if records is not None else None
+            seen = await store.aio.sessions.get_title(session_id) or ""
         if record and record.idle and not record.manual_wait:
             record = None  # switched off: what the title shows is the person's
         marks, status, base = (record or Record()).parts(current)

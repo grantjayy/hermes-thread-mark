@@ -188,6 +188,159 @@ def test_a_low_chat_is_only_pinned_by_the_person(chats, plugin, monkeypatch, rep
     assert chats.pinned()
 
 
+@pytest.fixture
+def mark(chats, plugin, monkeypatch):  # noqa: F811
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    return lambda words, session_id="chat": asyncio.run(
+        plugin.module.mark_session_title(words, session_id, chats.records))
+
+
+@pytest.mark.parametrize("theirs", [True, False])
+@pytest.mark.parametrize("compressed", [True, False])
+def test_an_archived_chat_is_unpinned_whoever_pinned_it(chats, theirs, compressed):
+    tip = "chat"
+    if theirs:
+        chats.store.sessions.set_pinned("chat", True)
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    if compressed:
+        _compress(chats)
+        tip = "tip"
+    assert chats.pinned(tip)
+    chats.store.sessions.set_archived(tip, True)
+    chats.pass_()
+    assert not chats.pinned(tip) and not chats.pinned("chat")
+    chats.store.sessions.set_archived(tip, False)
+    chats.off()
+    assert not chats.pinned(tip)
+
+
+def test_an_archived_earlier_piece_does_not_unpin_the_chat(chats):
+    chats.store.sessions.set_pinned("chat", True)
+    _compress(chats)
+    chats.sql("UPDATE sessions SET archived = 1 WHERE id = 'chat'")
+    chats.pass_()
+    assert chats.pinned("tip")
+
+
+def test_a_personal_pin_the_person_takes_off_stays_off(chats):
+    chats.store.sessions.set_pinned("chat", True)
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("✅ Sent again.")
+    chats.pass_()
+    assert chats.pinned()
+
+
+@pytest.mark.parametrize("seen", [True, False])
+@pytest.mark.parametrize("next_", ["prompt", "question"])
+def test_unpinning_a_finished_chat_does_not_hide_the_next_question(chats, seen, next_):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    if seen:
+        chats.pass_()
+        assert not chats.pinned()
+    if next_ == "prompt":
+        chats.open = {"chat": ["approval"]}
+    else:
+        chats.reply("Approved?")
+    assert chats.title() == "✋ Contract review"
+    assert chats.pinned()
+
+
+def test_a_wait_typed_into_the_title_is_the_persons(chats):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏱️✅ Bid")
+    assert chats.title() == "⏱️✅ Bid"
+    assert not chats.pinned()
+    chats.store.sessions.set_title("chat", "✅ Review ⏱️")
+    chats.pass_()
+    assert not chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat").endswith("Review ⏱️")
+
+
+@pytest.mark.parametrize("title, after, off", [
+    ("✋ Contract review #2", "⏳ Contract review #2", "Contract review #2"),
+    ("👀 Contract review #2", "⏳ Contract review #2", "Contract review #2"),
+    ("✅ Walkthrough", "⏳ ✅ Walkthrough", "✅ Walkthrough"),
+])
+def test_a_branch_made_before_its_parent_changed(chats, title, after, off):
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.add("branch", title)
+    chats.sql("UPDATE sessions SET parent_session_id = 'chat' WHERE id = 'branch'")
+    chats.reply("✅ Sent.")
+    chats.reply("⏳ Running.", "branch")
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == "✅ Contract review"
+    assert chats.store.sessions.get_title("branch").replace(" ", "") == after.replace(" ", "")
+    chats.off()
+    assert chats.store.sessions.get_title("branch") == off
+
+
+def test_a_status_that_could_not_be_written_is_not_ours_later(chats):
+    words = "X" * 98
+    chats.store.sessions.set_title("chat", words)
+    chats.add("other", f"✅ {words}")
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == words
+    chats.store.sessions.set_title("other", "Other")
+    chats.store.sessions.set_title("chat", f"✅ {words}")
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == f"✅ {words}"
+
+
+def test_a_title_of_only_marks_is_not_pinned_when_done(chats, mark):
+    chats.store.sessions.set_title("chat", None)
+    chats.reply("✅ Sent.")
+    mark("top")
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == "🔺"
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("before", ["", "⏳ "])
+def test_a_reply_that_comes_while_jev_answers_is_judged_first(chats, before):
+    if before:
+        chats.reply("⏳ Running.")
+        chats.pass_()
+    chats.reply("The show rate is 41%.")
+    chats.during_jev = lambda: chats.reply("Approved?")
+    chats.pass_()
+    assert chats.store.sessions.get_title("chat") == before + "Contract review"
+    chats.during_jev = lambda: None
+    assert chats.title() == "✋ Contract review"
+
+
+def test_mark_while_the_status_changes(chats, plugin, mark, monkeypatch):  # noqa: F811
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.reply("✅ Sent.")
+    find, passes = plugin.module.conversation, iter([chats.pass_])
+
+    def meanwhile(*args):
+        for once in passes:
+            once()
+        return find(*args)
+
+    monkeypatch.setattr(plugin.module, "conversation", meanwhile)
+    mark("low")
+    assert chats.title() == "🐌✅ Contract review"
+    assert not chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "🐌 Contract review"
+
+
 @pytest.mark.parametrize("theirs", [True, False])
 @pytest.mark.parametrize("end", ["on", "off"])
 def test_an_eyes_status_of_an_earlier_version_becomes_done(chats, theirs, end):
@@ -1543,7 +1696,7 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
 
     for _ in range(60):
         event = pick.choice(["reply", "reply", "turn", "stop", "ask", "rename", "edit", "mark", "pin", "compress",
-                             "watch", "off", "on", "reload", "day", "pass", "pass", "pass"])
+                             "watch", "off", "on", "reload", "day", "archive", "pass", "pass", "pass"])
         if event == "reply":
             chats.answers = {name: pick.random() for name in CALM}
             chats.reply(pick.choice(["✅ Done.", "Approved?", "Which one?", "⏳ Running.", "[SILENT]"]), tip)
@@ -1589,6 +1742,12 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             chats.worker.records = chats.records
         elif event == "day":
             chats.now += 90_000
+        elif event == "archive" and chats.on:
+            chats.store.sessions.set_archived(tip, True)
+            chats.pass_()
+            assert not chats.pinned(tip)
+            chats.store.sessions.set_archived(tip, False)
+            theirs = False
         if event == "pass" and chats.on:
             chats.pass_()
             title, (_, _, base) = chats.store.sessions.get_title(tip), split()

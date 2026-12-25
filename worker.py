@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sqlite3
 import sys
 import threading
@@ -23,7 +24,7 @@ from typing import Any, NamedTuple
 
 from .judge import ask_jev, marked_status, needs_jev, verdict
 from .records import Record, Records, Written
-from .titles import DONE, NEEDS_YOU, STOPPED, WAITING, compose_title, split_title
+from .titles import DONE, NEEDS_YOU, STATUSES, STOPPED, WAITING, compose_title, split_title
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,7 @@ class Worker:
 
     def sweep(self, db: sqlite3.Connection, served: Served, asked: frozenset[str] | None = None) -> None:
         asked = self._asked(served.authority) if asked is None else asked
+        self._unpin_archived(db, served.store)
         outside = self._outside_watches()
         titled = [r["id"] for r in db.execute(f"SELECT id FROM sessions WHERE {_ELIGIBLE} AND title IS NOT NULL")]
         # An untitled chat has nothing to show a status on; it matters while it asks, or while our pin is on it.
@@ -198,8 +200,11 @@ class Worker:
         if record is not None and not record.idle:
             return record
         parent = self.records.get(conversation(store, chat.parent)[0]) if chat.parent and record is None else None
-        if parent is not None:
-            return Record(written=parent.written)  # a branch copied the title only
+        if parent is not None:  # a branch copies the title only, perhaps before the parent's status changed
+            for status in ("", *STATUSES):
+                _, found, base = split_title(chat.title, (status,))
+                if found == status and _unnumbered(base) == _unnumbered(parent.written.base):
+                    return Record(written=Written(chat.title, chat.title, status, base))
         record = record or Record()
         return replace(record, found_wait="wait" in record.parts(chat.title)[0] and not record.manual_wait)
 
@@ -309,6 +314,8 @@ class Worker:
         chat = self._chat(db, chat_id, root)
         if chat is None or not self._active():
             return
+        if reply and record != before and self._last_reply(db, served.store, lineage) != reply:
+            return  # a newer reply came meanwhile
         waits = root in asked
         working, stopped = self._turn(db, served.store, lineage, reply)
         judged = verdict(record.marked, record.answers)
@@ -320,21 +327,30 @@ class Worker:
         record = self.records.change(
             root, auto_wait=auto_wait, pin_refused=record.pin_refused, reply_at=record.reply_at, marked=record.marked,
             answers=record.answers, ask_after=record.ask_after, ask_failures=record.ask_failures, **first)
+        if self._typed_wait(record, chat.title):
+            record = self.records.change(root, manual_wait=True)
         # Telegram posts a line in the topic for each rename, so a topic keeps its last status during a turn.
         busy = working and not waits
         shown = record.written.status if busy and chat.source == "telegram" else status
         if chat.title:
             chat = self._title(served.store, chat, record, shown)
-        marks = {*record.parts(chat.title)[0], *(("wait",) if auto_wait else ())}
-        wants_pin = bool(chat.title) and self.clock() - record.reply_at < OLD_SECONDS and (
-            status == NEEDS_YOU or status == DONE and "wait" not in marks)
-        self._pin(served.store, chat, record, "low" not in marks and (waits or wants_pin))
+        marks, _, base = self.records.get(root).parts(chat.title)
+        wants_pin = bool(base) and self.clock() - record.reply_at < OLD_SECONDS and (
+            status == NEEDS_YOU or status == DONE and not auto_wait and "⏱" not in chat.title)
+        self._pin(served.store, chat, record, "low" not in marks and (waits or wants_pin),
+                  f"{status} {waits} {record.reply_at}")
         if chat.source == "discord" and chat.title and not busy:
             on = self.discord_names()
             self._sync_thread(served, chat, chat.title if on else _plain(self.records.get(root), chat.title),
                               leave=not on)
 
     # Writing
+
+    @staticmethod
+    def _typed_wait(record: Record, title: str) -> bool:
+        """Whether the person typed a ⏱️ in front of the title, instead of setting it with /mark."""
+        return (title not in (record.written.title, record.trying.title) and "wait" in split_title(title)[0]
+                and "wait" not in split_title(record.written.title)[0] and not record.found_wait)
 
     def _title(self, store: Any, chat: Chat, record: Record, status: str) -> Chat:
         marks, _, base = record.parts(chat.title)
@@ -367,20 +383,34 @@ class Worker:
                 (new.title or None, bool(new.title), chat.id, chat.title, closed_too)).rowcount)
         except sqlite3.IntegrityError:  # another chat has this exact title
             numbered = store.sessions.next_title_in_lineage(new.title)
-            return None if numbered == new.title else self._write_title(
+            title = None if numbered == new.title else self._write_title(
                 store, chat, new._replace(title=numbered), closed_too=closed_too)
+            if title is None:  # nothing was written, so a person can give the chat this title later
+                self.records.change(chat.root, trying=Written())
+            return title
         self.records.change(chat.root, trying=Written(), **({"written": new} if done else {}))
         return new.title if done else None
 
-    def _pin(self, store: Any, chat: Chat, record: Record, pin: bool) -> None:
-        if record.pinned and not chat.pinned:  # the person unpinned it
-            self.records.change(chat.root, pinned=False, pin_refused=True)
-        elif pin and not chat.pinned and not record.pin_refused:
-            if _flip_pin(store, chat.id, True):
-                self.records.change(chat.root, pinned=True)
-        elif not pin and record.pinned:
+    def _unpin_archived(self, db: sqlite3.Connection, store: Any) -> None:
+        """Hermes keeps a pinned chat in the list after it is archived. Archiving is to take it out, also when the
+        person had pinned it."""
+        for row in db.execute("SELECT id FROM sessions WHERE archived = 1 AND pinned = 1").fetchall():
+            lineage = conversation(store, row["id"])  # its last session is the chat; an earlier one can be archived alone
+            if self._active() and _flip_pin(store, lineage[-1], False, archived=True) and self.records.get(lineage[0]):
+                self.records.change(lineage[0], pinned=False, pin_seen=False)
+
+    def _pin(self, store: Any, chat: Chat, record: Record, pin: bool, about: str) -> None:
+        """Pin the chat or take our pin off. A person who unpins it, whoever had pinned it, has seen what it was
+        *about*, so it stays unpinned until that changes."""
+        same = record.pin_about in ("", about)
+        refused = same and (record.pin_refused or not chat.pinned and (record.pinned or record.pin_seen))
+        ours, pinned = record.pinned and chat.pinned, chat.pinned
+        if pin and not pinned and not refused:
+            ours = pinned = _flip_pin(store, chat.id, True, chat.title)
+        elif not pin and ours:
             _flip_pin(store, chat.id, False)
-            self.records.change(chat.root, pinned=False)
+            ours = pinned = False
+        self.records.change(chat.root, pinned=ours, pin_refused=refused, pin_seen=pinned, pin_about=about)
 
     def _sync_thread(self, served: Served, chat: Chat, title: str, *, leave: bool = False) -> bool:
         """Give the Discord thread this title, one rename at a time, the newest title next. With *leave* (switched
@@ -605,15 +635,21 @@ def conversation(store: Any, chat_id: str) -> tuple[str, ...]:
     return tuple(store.lineage.chain(row["id"])) if row else (chat_id,)
 
 
-def _flip_pin(store: Any, chat_id: str, pinned: bool) -> bool:
-    """Change the pin of the whole compression lineage, only if it is not already so. A closed chat is never pinned."""
+def _unnumbered(title: str) -> str:
+    return re.sub(r" #\d+$", "", title)
+
+
+def _flip_pin(store: Any, chat_id: str, pinned: bool, title: str | None = None, *, archived: bool = False) -> bool:
+    """Change the pin of the whole compression lineage, only if it is not already so. A closed chat is never pinned,
+    and neither is one that no longer has the *title* it was judged by. *archived*: only while it is archived."""
     from persistence.sqlite.conversation._store.sessions import _set_lineage_column_in_transaction
 
     holder = store.sessions._store.holder()
 
     def write(conn: sqlite3.Connection) -> bool:
         ready = conn.execute("SELECT 1 FROM sessions WHERE id = ? AND pinned = ? AND (pinned OR archived = 0 AND"
-                             " hidden = 0)", (chat_id, int(not pinned))).fetchone()
+                             " hidden = 0) AND (? IS NULL OR coalesce(title, '') = ?) AND archived >= ?",
+                             (chat_id, int(not pinned), title, title, int(archived))).fetchone()
         return ready is not None and bool(
             _set_lineage_column_in_transaction(holder, conn, "pinned", chat_id, int(pinned)))
 
