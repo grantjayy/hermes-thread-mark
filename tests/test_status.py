@@ -374,6 +374,101 @@ def test_a_pin_after_an_unpin_and_an_archive_is_the_persons(chats, mark):
     assert chats.pinned()
 
 
+@pytest.mark.parametrize("words", ["Contract review", "X" * 100])
+@pytest.mark.parametrize("prompt", [True, False])
+def test_an_unpin_from_before_the_upgrade_holds_while_nothing_changed(chats, words, prompt):
+    chats.store.sessions.set_title("chat", words)
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    if prompt and len(words) < 99:
+        chats.open = {"chat": ["approval"]}
+        chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.records.change("chat", pin_about="", pin_seen=False)  # as the earlier version left it
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_archiving_before_a_pass_dismisses_the_result(chats, pinned):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.records.change("chat", pinned=False, pin_seen=False, pin_about="")  # as the earlier version left it
+    chats.store.sessions.set_pinned("chat", pinned)
+    chats.store.sessions.set_archived("chat", True)
+    chats.pass_()
+    chats.store.sessions.set_archived("chat", False)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+
+
+def test_an_unpin_is_noted_also_when_the_title_cannot_be_written(chats, mark, monkeypatch):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.reply("Approved?")
+    holder = chats.store.sessions._store.holder()
+    write = type(holder)._execute_write
+
+    def refuse(self, *args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(type(holder), "_execute_write", refuse)
+    chats.pass_()
+    monkeypatch.setattr(type(holder), "_execute_write", write)
+    chats.store.sessions.set_pinned("chat", True)
+    chats.pass_()
+    mark("low")
+    chats.pass_()
+    assert chats.pinned()
+    chats.off()
+    assert chats.pinned()
+
+
+@pytest.mark.parametrize("then", ["pass", "mark", "off"])
+@pytest.mark.parametrize("seen", ["no reply", "answer", "wait that ended"])
+def test_a_typed_wait_is_noted_before_anything_is_written(chats, mark, seen, then):
+    if seen == "wait that ended":
+        chats.store.sessions.set_title("chat", "⏱️ Contract review")
+    if seen != "no reply":
+        chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.pass_()
+    status = "" if seen == "no reply" else "✅"
+    chats.store.sessions.set_title("chat", f"⏱️{status} Contract review")
+    if then == "mark":
+        mark("top")
+    if then != "off":
+        chats.reply("✅ Sent again.")
+        top = "🔺" if then == "mark" else ""
+        assert chats.title() == f"{top}⏱️✅ Contract review"
+        assert not chats.pinned()
+        chats.store.sessions.set_title("chat", f"{top}✅ Contract review")
+        mark("repeat")
+        assert chats.title() == f"{top}✅ Contract review".replace("✅", "🔁✅")
+        assert chats.pinned()
+        chats.off()
+        assert chats.store.sessions.get_title("chat") == f"{top}🔁 Contract review"
+    else:
+        chats.off()
+        assert chats.store.sessions.get_title("chat") == "⏱️ Contract review"
+
+
+def test_a_rename_during_mark_wins(chats, plugin, mark, monkeypatch):  # noqa: F811
+    write = plugin.module._replace_title
+
+    def late(*args):
+        chats.store.sessions.set_title("chat", "New words")
+        return write(*args)
+
+    monkeypatch.setattr(plugin.module, "_replace_title", late)
+    assert "Try again" in mark("low")
+    assert chats.store.sessions.get_title("chat") == "New words"
+
+
 def _earlier_version(chats, **values):
     """The record and title that the version with 👀 left behind."""
     old = chats.worker_module.Written("👀 Contract review", "👀 Contract review", "👀", "Contract review")
@@ -447,22 +542,22 @@ def test_a_wait_typed_in_and_taken_out_again(chats, between):
     assert chats.store.sessions.get_title("chat") == "Contract review"
 
 
-def test_the_worker_waits_until_mark_has_written_the_title_and_the_record(chats, mark, monkeypatch):
+def test_the_worker_waits_until_mark_has_written_the_title_and_the_record(chats, plugin, mark,  # noqa: F811
+                                                                          monkeypatch):
     chats.reply("Approved?")
     chats.pass_()
     chats.reply("✅ Sent.")
-    sessions = type(chats.store.sessions)
-    write, started = sessions.set_title, []
+    write, started = plugin.module._replace_title, []
 
-    def paused(self, *args, **kwargs):
-        done = write(self, *args, **kwargs)
+    def paused(*args):
+        done = write(*args)
         if not started:  # the worker comes between the title and the record
             started.append(threading.Thread(target=chats.pass_))
             started[0].start()
             started[0].join(0.5)
         return done
 
-    monkeypatch.setattr(sessions, "set_title", paused)
+    monkeypatch.setattr(plugin.module, "_replace_title", paused)
     mark("low")
     started[0].join(10)
     chats.pass_()
@@ -1826,7 +1921,7 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
 
     for _ in range(60):
         event = pick.choice(["reply", "reply", "turn", "stop", "ask", "rename", "edit", "mark", "pin", "compress",
-                             "watch", "off", "on", "reload", "day", "archive", "pass", "pass", "pass"])
+                             "watch", "off", "on", "reload", "day", "archive", "type wait", "pass", "pass", "pass"])
         if event == "reply":
             chats.answers = {name: pick.random() for name in CALM}
             chats.reply(pick.choice(["✅ Done.", "Approved?", "Which one?", "⏳ Running.", "[SILENT]"]), tip)
@@ -1872,6 +1967,14 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             chats.worker.records = chats.records
         elif event == "day":
             chats.now += 90_000
+        elif event == "type wait" and not (chats.records.get("chat") or chats.worker_module.Record()).idle:
+            chats.pass_() if chats.on else None  # new words and a ⏱️ between two passes look like an edit of the words
+            title = chats.store.sessions.get_title(tip)
+            if chats.on and "⏱️" not in title:  # one that is there before the first pass counts as automatic
+                front = next((i for i, c in enumerate(title) if c not in "🔺🐌"), len(title))
+                gap = " " if title[front:front + 1].isalpha() else ""
+                chats.store.sessions.set_title(tip, f"{title[:front]}⏱️{gap}{title[front:]}")
+                marks = marks | {"wait"}
         elif event == "archive" and chats.on:
             chats.store.sessions.set_archived(tip, True)
             chats.pass_()

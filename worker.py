@@ -324,6 +324,7 @@ class Worker:
             return
         if reply and record != before and self._last_reply(db, served.store, lineage) != reply:
             return  # a newer reply came meanwhile
+        noticed = self.records.notice(root, chat.title, chat.pinned) or before
         waits = root in asked
         working, stopped = self._turn(db, served.store, lineage, reply)
         judged = verdict(record.marked, record.answers)
@@ -335,9 +336,6 @@ class Worker:
         record = self.records.change(
             root, auto_wait=auto_wait, reply_at=record.reply_at, marked=record.marked, answers=record.answers,
             ask_after=record.ask_after, ask_failures=record.ask_failures, **first)
-        typed = self._typed_wait(record, chat.title)
-        if typed is not None:
-            record = self.records.change(root, manual_wait=typed)
         # Telegram posts a line in the topic for each rename, so a topic keeps its last status during a turn.
         busy = working and not waits
         shown = record.written.status if busy and chat.source == "telegram" else status
@@ -346,26 +344,18 @@ class Worker:
         marks, _, base = self.records.get(root).parts(chat.title)
         wants_pin = bool(base) and self.clock() - record.reply_at < OLD_SECONDS and (
             status == NEEDS_YOU or status == DONE and not auto_wait and "⏱" not in chat.title)
-        self._pin(served.store, chat, record, "low" not in marks and (waits or wants_pin),
-                  f"{status} {waits} {record.reply_at}", before.pin_about or _was_about(before))
+        about, was_about = f"{status} {waits} {record.reply_at}", noticed.about()
+        # An earlier version noted an unpin without what it was about. It holds unless there is something new to do.
+        if not noticed.pin_about and noticed.pin_refused and noticed.reply_at == record.reply_at and (
+                status != NEEDS_YOU or noticed.written.status == NEEDS_YOU):
+            was_about = about
+        self._pin(served.store, chat, record, "low" not in marks and (waits or wants_pin), about, was_about)
         if chat.source == "discord" and chat.title and not busy:
             on = self.discord_names()
             self._sync_thread(served, chat, chat.title if on else _plain(self.records.get(root), chat.title),
                               leave=not on)
 
     # Writing
-
-    @staticmethod
-    def _typed_wait(record: Record, title: str) -> bool | None:
-        """Whether the person typed a ⏱️ in front of the title or took it out there, instead of with /mark. ``None``
-        when they did neither. New words without our status are another title, not an edit of this one."""
-        ours = record.written
-        if not ours.title or title in (ours.title, record.trying.title):
-            return None
-        (marks, status, base), had = record.parts(title), "wait" in split_title(ours.title)[0]
-        if "wait" in marks:
-            return None if had or record.found_wait else True
-        return False if had and (status or base == ours.base) else None
 
     def _title(self, store: Any, chat: Chat, record: Record, status: str) -> Chat:
         marks, _, base = record.parts(chat.title)
@@ -375,8 +365,6 @@ class Worker:
         if len(wanted) > TITLE_LIMIT:
             status, wanted = "", compose_title(own, "", base)
         if wanted == chat.title or record.written[:2] == (chat.title, wanted):
-            if record.written.title and record.written.title != chat.title:  # a person's edit gave just this title
-                self.records.change(chat.root, written=Written(wanted, wanted, status, base))
             return chat
         if not wanted and not record.written.title:
             return chat  # a title of only a ⏱️ that we never touched
@@ -420,15 +408,15 @@ class Worker:
             if self._active():  # the last session of a conversation is the chat; an earlier one can be archived alone
                 _flip_pin(store, conversation(store, row["id"])[-1], False, archived=True)
         for root, record in self.records.all().items():
-            if (record.pinned or record.pin_seen) and self._active() and db.execute(
+            if not (record.idle or record.pin_refused) and self._active() and db.execute(
                     "SELECT 1 FROM sessions WHERE id = ? AND archived = 1", (store.lineage.tip(root),)).fetchone():
                 self.records.change(root, pinned=False, pin_seen=False, pin_refused=True,
-                                    pin_about=record.pin_about or _was_about(record))
+                                    pin_about=record.about())
 
     def _pin(self, store: Any, chat: Chat, record: Record, pin: bool, about: str, was_about: str) -> None:
         """Pin the chat or take our pin off. A person who unpins it, whoever had pinned it, has seen what it was
         about, so it stays unpinned until that changes."""
-        refused = about == was_about and (record.pin_refused or not chat.pinned and (record.pinned or record.pin_seen))
+        refused = about == was_about and record.pin_refused
         ours, pinned = record.pinned and chat.pinned, chat.pinned
         if pin and not pinned and not refused:
             ours = pinned = _flip_pin(store, chat.id, True, chat.title)
@@ -581,7 +569,7 @@ class Worker:
             return
         chat = Chat(chat_id, root, row["source"], row["title"] or "", bool(row["pinned"]), "",
                     row["session_key"] or "")
-        title = chat.title
+        title, record = chat.title, self.records.notice(root, chat.title, chat.pinned)
         if title and (record.written.title or record.trying.title):
             plain, base = _plain(record, title), record.parts(title)[2]
             if plain != title:
@@ -665,11 +653,6 @@ def conversation(store: Any, chat_id: str) -> tuple[str, ...]:
         row = get_session(holder, row["parent_session_id"])
         seen.add(row["id"])
     return tuple(store.lineage.chain(row["id"])) if row else (chat_id,)
-
-
-def _was_about(record: Record) -> str:
-    """What the pin of a record from an earlier version was about. It showed 👀 for what is ✅ now."""
-    return f"{DONE if record.written.status == '👀' else record.written.status} False {record.reply_at}"
 
 
 def _unnumbered(title: str) -> str:

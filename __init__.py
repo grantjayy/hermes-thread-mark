@@ -72,6 +72,20 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
         return await asyncio.to_thread(_mark, store, session_id, words, records)
 
 
+def _replace_title(store: Any, session_id: str, current: str, title: str) -> bool:
+    """Write the title as ``/title`` does, but only over the one that was read: a rename in between wins."""
+    from persistence.sqlite.conversation._store.titles import TITLE_SOURCE_USER, _set_session_title_in_transaction
+
+    holder = store.sessions._store.holder()
+
+    def write(conn: Any) -> bool:
+        row = conn.execute("SELECT title FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return row is not None and (row["title"] or "") == current and bool(_set_session_title_in_transaction(
+            holder, conn, session_id, title or None, source=TITLE_SOURCE_USER))
+
+    return holder._execute_write(write)
+
+
 def _mark(store: Any, session_id: str, words: list[str], records: Optional[Records]) -> str:
     from persistence.conversation.sessions import sanitize_title
 
@@ -82,7 +96,7 @@ def _mark(store: Any, session_id: str, words: list[str], records: Optional[Recor
     # Session status changes the same title and record, so it waits until both are written.
     with records.writing if records is not None else nullcontext():
         current = store.sessions.get_title(session_id) or ""
-        record = records.get(root) if records is not None else None
+        record = records.notice(root, current) if records is not None else None
         if record and record.idle and not record.manual_wait:
             record = None  # switched off: what the title shows is the person's
         marks, status, base = (record or Record()).parts(current)
@@ -100,15 +114,17 @@ def _mark(store: Any, session_id: str, words: list[str], records: Optional[Recor
         if new_title != current:
             try:
                 # Clearing every mark from a title that held only marks leaves the chat untitled.
-                if not store.sessions.set_title(session_id, new_title or None):
-                    return "Could not find this chat's session."
+                if not _replace_title(store, session_id, current, new_title):
+                    if store.sessions.get(session_id) is None:
+                        return "Could not find this chat's session."
+                    return "The chat was renamed at the same moment. Try again."
             except ValueError as exc:  # another chat holds the title, or the title is locked
                 return f"Could not change the chat title: {exc}"
             logger.info("hermes-thread-mark: session %s retitled %r -> %r", session_id, current, new_title)
         if records is not None:
             changed = {"manual_wait": "wait" in wanted} if {"wait", "clear"} & set(words) else {}
             # Also when only the ⏱️ stays that session status set: from now on it is not the person's.
-            if record and (record.written.title or record.auto_wait and "wait" not in wanted):
+            if record and not record.idle:
                 changed["written"] = Written(new_title, new_title, status, base)
             if changed:
                 records.change(root, **changed)

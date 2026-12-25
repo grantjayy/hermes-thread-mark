@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import NamedTuple
 
-from .titles import split_title
+from .titles import DONE, split_title
 
 
 class Written(NamedTuple):
@@ -62,6 +62,24 @@ class Record:
         return split_title(title, (self.written.status,))
 
 
+    def about(self) -> str:
+        """What the pin is about. Records of an earlier version do not say; it showed 👀 for what is ✅ now."""
+        status = DONE if self.written.status == "👀" else self.written.status
+        return self.pin_about or f"{status} False {self.reply_at}"
+
+    def typed_wait(self, title: str) -> bool | None:
+        """Whether the person typed a ⏱️ in front of the title or took it out there, instead of with /mark. ``None``
+        when they did neither. New words without our status are another title, not an edit of this one."""
+        ours = self.written
+        if title in (ours.title, self.trying.title):
+            return None
+        (marks, status, base), had = self.parts(title), "wait" in split_title(ours.title)[0]
+        edited = bool(status) or base == ours.base or not ours.status
+        if "wait" in marks:
+            return None if had and edited or self.found_wait and not ours.title else True
+        return False if had and edited else None
+
+
 def _load(data: str) -> Record:
     """A stored record. Fields that another version of the plugin wrote are left out, missing ones get their default."""
     known = {field.name for field in fields(Record)}
@@ -112,6 +130,20 @@ class Records:
                 if record.thread == key and other != root:
                     self.change(other, thread="")
             self.change(root, thread=key)
+
+    def notice(self, root: str, title: str, pinned: bool | None = None) -> Record | None:
+        """Note what the person changed by hand since the last write, before anything of ours is written over it."""
+        record = self.get(root)
+        if record is None or record.idle:
+            return record
+        changed: dict[str, object] = {}
+        typed = record.typed_wait(title)
+        if typed is not None and (record.written.title or typed != record.manual_wait):
+            _, status, base = record.parts(title)
+            changed |= {"manual_wait": typed, "written": Written(title, title, status, base)}
+        if pinned is False and (record.pinned or record.pin_seen):
+            changed |= {"pinned": False, "pin_seen": False, "pin_refused": True, "pin_about": record.about()}
+        return self.change(root, **changed) if changed else record
 
     def forget_chat(self, root: str) -> None:
         """The title and the pin are the person's again. Kept: their own ⏱️, and that the Discord thread still has
