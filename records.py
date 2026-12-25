@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import NamedTuple
 
-from .titles import split_title
+from .titles import compose_title, split_title
 
 
 class Written(NamedTuple):
@@ -21,6 +21,15 @@ class Written(NamedTuple):
     wanted: str = ""
     status: str = ""
     base: str = ""
+
+
+class Sent(NamedTuple):
+    """Where a name we sent to a Discord thread came from: the chat, and its title without our status."""
+
+    root: str
+    marks: Sequence[str]
+    base: str
+    found_wait: bool
 
 
 @dataclass(frozen=True)
@@ -105,21 +114,31 @@ class Records:
         if self.change(root, **kept) == Record():
             self.drop(root)
 
-    def threads(self) -> dict[str, dict[str, str]]:
-        """By session key of the Discord thread: each name of ours it can show, with the name to give back for it."""
+    def threads(self) -> dict[str, dict[str, Sent]]:
+        """By session key of the Discord thread: each name of ours it can show."""
         with self._lock:
-            return {key: json.loads(names) for key, names in self._db.execute("SELECT key, names FROM threads").fetchall()}
+            rows = self._db.execute("SELECT key, names FROM threads").fetchall()
+        return {key: {name: Sent(*sent) for name, sent in json.loads(names).items()} for key, names in rows}
 
-    def note_thread(self, key: str, name: str, plain: str) -> None:
+    def plain_name(self, key: str, name: str) -> str:
+        """What to give a thread back for *name*: itself when it is not ours. The ⏱️ stays while the person has set it
+        on the chat that sent the name, which is asked now because /mark can change it at any time."""
+        with self._lock:
+            sent = self.threads().get(key, {}).get(name)
+            if sent is None:
+                return name
+            theirs = sent.found_wait or (self.get(sent.root) or Record()).manual_wait
+        return compose_title([m for m in sent.marks if m != "wait" or theirs], "", sent.base)
+
+    def note_thread(self, key: str, name: str, sent: Sent) -> None:
         """Before *name* is sent. The earlier names stay: when this one does not arrive, one of them is shown."""
-        self.change_thread(key, lambda names: {**names, name: plain})
+        self._change_thread(key, lambda names: {**names, name: sent})
 
-    def settle_thread(self, key: str, name: str, plain: str) -> None:
-        """The thread shows *name*, so no other name of ours is out there. A name of ours stays noted also when there
-        is nothing to take off: who set its ⏱️ can change while the name stays the same. No *name*: none is ours."""
-        self.change_thread(key, lambda names: {name: plain} if name in names else {})
+    def settle_thread(self, key: str, name: str = "", sent: Sent | None = None) -> None:
+        """The thread shows *name*, so no other name of ours is out there. No *name*: none is ours."""
+        self._change_thread(key, lambda names: {name: sent} if sent and name in names else {})
 
-    def change_thread(self, key: str, change: Callable[[dict[str, str]], dict[str, str]]) -> None:
+    def _change_thread(self, key: str, change: Callable[[dict[str, Sent]], dict[str, Sent]]) -> None:
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:

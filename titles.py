@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Collection, Iterable
 
@@ -37,3 +38,8 @@ def compose_title(marks: Iterable[str], status: str, base: str) -> str:
     # Emoji always touch: a title that starts with its own emoji joins the prefix directly.
     gap = "" if base and unicodedata.category(base[0]) == "So" else " "
     return f"{prefix}{gap}{base}".strip()
+
+
+def has_words(text: str) -> bool:
+    """Whether *text* is more than emoji and signs. Some emoji are built from a digit or a letter, such as 1️⃣ and ℹ️."""
+    return any(c.isalnum() for c in re.sub("(?s:.)(?:\ufe0f\u20e3?|\u20e3)", "", text))
