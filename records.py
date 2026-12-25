@@ -37,6 +37,7 @@ class Record:
     pin_refused: bool = False
     # What the last pass saw: whether the chat had a pin, anybody's, and the status and reply it was about.
     pin_seen: bool = False
+    known: bool = False  # looked at before, which nothing else tells once the title and the pin are gone
     pin_about: str = ""
     # The last visible reply and what Jev said about it.
     reply_at: float = 0.0
@@ -144,7 +145,7 @@ class Records:
         record = self.get(root)
         if record is None or record.idle:
             return record
-        changed: dict[str, object] = {}
+        changed: dict[str, object] = {} if record.known else {"known": True}
         typed = record.typed_wait(title)
         if typed is not None:
             changed["manual_wait"] = typed

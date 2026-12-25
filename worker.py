@@ -147,12 +147,12 @@ class Worker:
         self._notice_all(db, served.store)
         self._unpin_archived(db, served.store)
         outside = self._outside_watches()
-        titled = [r["id"] for r in db.execute(f"SELECT id FROM sessions WHERE {_ELIGIBLE} AND title IS NOT NULL")]
+        titled = [r["id"] for r in db.execute(f"SELECT id FROM sessions WHERE {_ELIGIBLE} AND (title IS NOT NULL OR pinned = 1)")]
         # An untitled chat has nothing to show a status on; it matters while it asks, while our pin is on it, or while
         # an unpin holds.
         untitled = {served.store.lineage.tip(owner) for owner in asked} | {
             served.store.lineage.tip(root) for root, record in self.records.all().items()
-            if record.pinned or record.pin_refused}
+            if record.pinned or record.pin_refused or record.pin_seen}
         for chat_id in dict.fromkeys([*titled, *sorted(untitled)]):
             if not self._active():
                 return
@@ -302,9 +302,10 @@ class Worker:
         try:
             key, text = self.jev_key(), self.redact(reply.text)
             # Both can take time. Nothing leaves for a chat archived, untitled, undone or switched off meanwhile.
-            now = self._chat(db, chat.id, chat.root)
-            if (not self._active() or now is None or not record.parts(now.title)[2]
-                    or self._last_reply(db, store, lineage) != reply):
+            if not self._active() or self._last_reply(db, store, lineage) != reply:
+                return None
+            now = self._chat(db, chat.id, chat.root)  # last, because the checks above take time too
+            if now is None or not record.parts(now.title)[2]:
                 return None
             answers = self.ask(text, key)
         except Exception as exc:
@@ -363,7 +364,7 @@ class Worker:
         stored = self.records.get(root)
         first = {} if stored and not stored.idle else {"written": before.written, "found_wait": before.found_wait}
         record = self.records.change(
-            root, auto_wait=auto_wait, reply_at=record.reply_at, marked=record.marked, answers=record.answers,
+            root, known=True, auto_wait=auto_wait, reply_at=record.reply_at, marked=record.marked, answers=record.answers,
             ask_after=record.ask_after, ask_failures=record.ask_failures, **first)
         # Telegram posts a line in the topic for each rename, so a topic keeps its last status during a turn.
         busy = working and not waits
@@ -371,7 +372,9 @@ class Worker:
         if chat.title:
             chat = self._title(served.store, chat, record, shown)
         marks, _, base = self.records.get(root).parts(chat.title)
-        wants_pin = bool(base) and self.clock() - record.reply_at < OLD_SECONDS and (
+        # An old result gets no new pin, but time alone never takes one away.
+        recent = self.clock() - record.reply_at < OLD_SECONDS or record.pinned and chat.pinned
+        wants_pin = bool(base) and recent and (
             status == NEEDS_YOU or status == DONE and not auto_wait and "⏱" not in chat.title)
         self._pin(served.store, chat, record, "low" not in marks and (waits or wants_pin),
                   f"{status} {waits} {record.reply_at}", noticed.about())

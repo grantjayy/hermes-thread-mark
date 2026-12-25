@@ -141,8 +141,21 @@ def test_a_finished_chat_is_pinned_until_the_person_unpins_it_or_goes_on(chats):
     chats.reply("And 43% last week.")
     chats.pass_()
     assert chats.pinned()
-    chats.now += 90 * 86400
+    chats.turn("started")
     chats.pass_()
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("reply, status", [("✅ Sent.", "✅"), ("Approved?", "✋")])
+def test_reading_a_chat_or_time_passing_changes_nothing(chats, reply, status):
+    chats.reply(reply)
+    chats.pass_()
+    for days in (0, 1, 90, 400):
+        chats.now += days * 86400
+        chats.sql("UPDATE sessions SET last_read_at = ? WHERE id = 'chat'", chats.now + 1)
+        chats.pass_()
+        assert (chats.title(), chats.pinned()) == (f"{status} Contract review", True)
+    chats.off()
     assert not chats.pinned()
 
 
@@ -632,6 +645,63 @@ def test_an_unpin_of_a_personal_pin_on_an_untitled_chat_holds_when_a_title_comes
     chats.reply("Approved?")
     chats.pass_()
     assert chats.pinned()
+
+
+def test_a_wait_in_a_new_title_is_theirs_also_when_nothing_else_is_known(chats):
+    chats.turn("terminal", "interrupted")
+    chats.pass_()
+    chats.records.change("chat", pin_about="", known=False)  # as the earlier version left it
+    assert chats.store.sessions.get_title("chat") == "⚠️ Contract review"
+    chats.store.sessions.set_title("chat", None)
+    chats.pass_()
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏱️ Mine")
+    chats.reply("✅ Sent.")
+    chats.turn("terminal", "completed")
+    chats.pass_()
+    assert not chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "⏱️ Mine"
+
+
+@pytest.mark.parametrize("never", [True, False])
+def test_an_unpin_on_an_untitled_chat_is_about_its_newest_reply(chats, never):
+    if never:
+        chats.store.sessions.set_title("chat", None)
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", None)
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", True)
+    chats.pass_()
+    chats.reply("✅ Filed.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "Files")
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("✅ Filed again.")
+    chats.pass_()
+    assert chats.pinned()
+    assert chats.asked == []
+
+
+@pytest.mark.parametrize("change", ["archived = 1", "hidden = 1", "title = NULL"])
+def test_nothing_is_sent_for_a_chat_that_changes_during_the_last_checks(chats, change):
+    chats.reply("The show rate is 41%.")
+    armed = []
+
+    def enabled():
+        if armed:
+            chats.sql(f"UPDATE sessions SET {change} WHERE id = 'chat'")
+        return True
+
+    chats.worker.enabled = enabled
+    chats.worker.redact = lambda text: armed.append(1) or text
+    chats.pass_()
+    assert chats.asked == []
 
 
 def test_an_unpin_is_noted_also_when_the_pass_stops_for_a_newer_reply(chats, mark):
@@ -2190,8 +2260,9 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             chats.records.close()
             chats.records = type(chats.records)(chats.tmp_path / "data")
             chats.worker.records = chats.records
-        elif event == "day":
+        elif event == "day":  # and they read the chat
             chats.now += 90_000
+            chats.sql("UPDATE sessions SET last_read_at = ? WHERE id = ?", chats.now, tip)
         elif event == "clear":  # the title, until the next one
             words, marks = "", set()
             chats.store.sessions.set_title(tip, None)
