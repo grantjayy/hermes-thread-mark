@@ -569,6 +569,71 @@ def test_an_unpinned_prompt_holds_when_only_the_title_changes(chats, first, then
     assert not chats.pinned()
 
 
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_wait_in_a_new_title_is_theirs_after_an_old_one_was_cleared(chats, mark, marked):
+    chats.store.sessions.set_title("chat", "⏱️ Contract review")
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", None)
+    chats.pass_()
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏱️ Mine")
+    if marked:
+        mark("top")
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == ("🔺" if marked else "") + "⏱️ Mine"
+
+
+@pytest.mark.parametrize("moment", ["key", "redact"])
+def test_nothing_is_sent_once_the_title_is_cleared(chats, moment):
+    def clear(value):
+        chats.store.sessions.set_title("chat", None)
+        return value
+
+    chats.reply("The show rate is 41%.")
+    if moment == "key":
+        chats.worker.jev_key = lambda: clear("key")
+    else:
+        chats.worker.redact = clear
+    chats.pass_()
+    assert chats.asked == []
+
+
+def test_nothing_is_sent_for_a_title_of_only_marks(chats, mark):
+    chats.store.sessions.set_title("chat", None)
+    chats.reply("The show rate is 41%.")
+    chats.open = {"chat": ["approval"]}
+    chats.pass_()
+    mark("top")
+    chats.pass_()
+    assert chats.asked == []
+    chats.store.sessions.set_title("chat", "🔺 Contract review")
+    chats.pass_()
+    assert len(chats.asked) == 1
+
+
+def test_an_unpin_of_a_personal_pin_on_an_untitled_chat_holds_when_a_title_comes(chats):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", None)
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", True)
+    chats.pass_()
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "Files")
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("Approved?")
+    chats.pass_()
+    assert chats.pinned()
+
+
 def test_an_unpin_is_noted_also_when_the_pass_stops_for_a_newer_reply(chats, mark):
     chats.reply("The show rate is 41%.")
     chats.pass_()
@@ -2130,7 +2195,6 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
         elif event == "clear":  # the title, until the next one
             words, marks = "", set()
             chats.store.sessions.set_title(tip, None)
-            chats.records.change("chat", manual_wait=False, found_wait=False)
             chats.pass_() if chats.on else None  # a new name within one pass looks like an edit of the old one
         elif event == "hide":  # and unpin; a pin shows the chat again
             chats.sql("UPDATE sessions SET hidden = 1, pinned = 0 WHERE id = ?", tip)

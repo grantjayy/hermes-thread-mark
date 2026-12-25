@@ -151,6 +151,10 @@ class Records:
         if title != record.written.title and not (title and title == record.trying.title):
             _, status, base = record.parts(title)  # a status that is gone from the title is no longer ours
             changed["written"] = Written(title, title, status, base)
+        if not title:
+            changed["found_wait"] = False  # it went with the title; one in the next title is new
+        if pinned:
+            changed["pin_seen"] = True
         if pinned is False and (record.pinned or record.pin_seen):
             changed |= {"pinned": False, "pin_seen": False, "pin_refused": True, "pin_about": record.about()}
         return self.change(root, **changed) if changed else record

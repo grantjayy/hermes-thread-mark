@@ -301,8 +301,10 @@ class Worker:
             return record
         try:
             key, text = self.jev_key(), self.redact(reply.text)
-            # Both can take time. Nothing leaves for a chat archived, undone or switched off meanwhile.
-            if not self._active() or self._chat(db, chat.id, chat.root) is None or self._last_reply(db, store, lineage) != reply:
+            # Both can take time. Nothing leaves for a chat archived, untitled, undone or switched off meanwhile.
+            now = self._chat(db, chat.id, chat.root)
+            if (not self._active() or now is None or not record.parts(now.title)[2]
+                    or self._last_reply(db, store, lineage) != reply):
                 return None
             answers = self.ask(text, key)
         except Exception as exc:
@@ -329,7 +331,7 @@ class Worker:
                 self.records.notice(root, chat.title, chat.pinned)
             before = self._record(served.store, chat)
         reply = self._last_reply(db, served.store, lineage)
-        if reply and chat.title:
+        if reply and before.parts(chat.title)[2]:
             record = self._judge(db, served.store, chat, lineage, before, reply)
         elif reply and reply.at != before.reply_at:  # nothing of an untitled chat is sent; Jev is due once it has a title
             marked = marked_status(reply.text)
