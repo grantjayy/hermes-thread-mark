@@ -10,8 +10,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .records import Record, Records, Written
 from .titles import MARKS, compose_title
@@ -56,7 +57,6 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
     their own, and the emoji stays while either holds.
     """
     from gateway.run import _gateway_runner_ref
-    from persistence.conversation.sessions import sanitize_title
 
     words = parse_args(raw_args)
     if words is None:
@@ -69,16 +69,20 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
         return "Chat titles are unavailable right now."
     lock = _locks.setdefault(f"session:{session_id}", asyncio.Lock())
     async with lock:
-        lineage = await asyncio.to_thread(conversation, store, session_id)
-        root = lineage[0]
-        if lineage[-1] != session_id:
-            records = None  # a middle piece of a conversation that goes on under another id
-        # The worker can change the title at any moment. Read it and what is known about it as one pair.
-        current, seen = "", None
-        while seen != current:
-            current = await store.aio.sessions.get_title(session_id) or ""
-            record = records.get(root) if records is not None else None
-            seen = await store.aio.sessions.get_title(session_id) or ""
+        return await asyncio.to_thread(_mark, store, session_id, words, records)
+
+
+def _mark(store: Any, session_id: str, words: list[str], records: Optional[Records]) -> str:
+    from persistence.conversation.sessions import sanitize_title
+
+    lineage = conversation(store, session_id)
+    root = lineage[0]
+    if lineage[-1] != session_id:
+        records = None  # a middle piece of a conversation that goes on under another id
+    # Session status changes the same title and record, so it waits until both are written.
+    with records.writing if records is not None else nullcontext():
+        current = store.sessions.get_title(session_id) or ""
+        record = records.get(root) if records is not None else None
         if record and record.idle and not record.manual_wait:
             record = None  # switched off: what the title shows is the person's
         marks, status, base = (record or Record()).parts(current)
@@ -96,7 +100,7 @@ async def mark_session_title(raw_args: str, session_id: str, records: Optional[R
         if new_title != current:
             try:
                 # Clearing every mark from a title that held only marks leaves the chat untitled.
-                if not await store.aio.sessions.set_title(session_id, new_title or None):
+                if not store.sessions.set_title(session_id, new_title or None):
                     return "Could not find this chat's session."
             except ValueError as exc:  # another chat holds the title, or the title is locked
                 return f"Could not change the chat title: {exc}"

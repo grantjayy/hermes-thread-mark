@@ -342,6 +342,136 @@ def test_mark_while_the_status_changes(chats, plugin, mark, monkeypatch):  # noq
 
 
 @pytest.mark.parametrize("theirs", [True, False])
+def test_unarchiving_does_not_bring_the_pin_back_for_the_same_result(chats, theirs):
+    if theirs:
+        chats.store.sessions.set_pinned("chat", True)
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_archived("chat", True)
+    chats.pass_()
+    chats.store.sessions.set_archived("chat", False)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("Approved?")
+    chats.pass_()
+    assert chats.pinned()
+
+
+def test_a_pin_after_an_unpin_and_an_archive_is_the_persons(chats, mark):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.store.sessions.set_archived("chat", True)
+    chats.pass_()
+    chats.store.sessions.set_archived("chat", False)
+    chats.store.sessions.set_pinned("chat", True)
+    chats.pass_()
+    mark("low")
+    chats.pass_()
+    assert chats.pinned()
+    chats.off()
+    assert chats.pinned()
+
+
+def _earlier_version(chats, **values):
+    """The record and title that the version with 👀 left behind."""
+    old = chats.worker_module.Written("👀 Contract review", "👀 Contract review", "👀", "Contract review")
+    chats.records.change("chat", written=old, pin_seen=False, pin_about="", **values)
+    chats.sql("UPDATE sessions SET title = '👀 Contract review', pinned = ? WHERE id = 'chat'",
+              int(values.get("pinned", False)))
+
+
+@pytest.mark.parametrize("next_", ["nothing", "prompt", "question"])
+def test_an_unpin_from_before_the_upgrade_only_counts_for_that_answer(chats, next_):
+    chats.reply("The show rate is 41%.")
+    chats.pass_()
+    _earlier_version(chats, pinned=False, pin_refused=True)
+    if next_ == "prompt":
+        chats.open = {"chat": ["approval"]}
+    elif next_ == "question":
+        chats.reply("Approved?")
+    chats.pass_()
+    assert chats.pinned() is (next_ != "nothing")
+
+
+@pytest.mark.parametrize("name", ["⚠️ Contract review", "✅ Contract review", "Contract review notes"])
+def test_a_name_given_to_a_branch_stays(chats, name):
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.add("branch", name)
+    chats.sql("UPDATE sessions SET parent_session_id = 'chat' WHERE id = 'branch'")
+    chats.reply("⏳ Running.", "branch")
+    chats.pass_()
+    chats.reply("Approved?", "branch")
+    chats.pass_()
+    chats.off()
+    assert chats.store.sessions.get_title("branch") == name
+
+
+def test_a_write_that_hermes_refused_is_not_ours_later(chats, monkeypatch):
+    chats.reply("✅ Sent.")
+    holder = chats.store.sessions._store.holder()
+    write = type(holder)._execute_write
+
+    def refuse(self, *args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(type(holder), "_execute_write", refuse)
+    chats.pass_()
+    monkeypatch.setattr(type(holder), "_execute_write", write)
+    chats.store.sessions.set_title("chat", "✅ Contract review")
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "✅ Contract review"
+
+
+@pytest.mark.parametrize("between", [True, False])
+def test_a_wait_typed_in_and_taken_out_again(chats, between):
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏱️✅ Contract review")
+    chats.pass_()
+    if between:
+        chats.reply("Approved?")
+        assert chats.title() == "⏱️✋ Contract review"
+        chats.reply("✅ Sent again.")
+        assert chats.title() == "⏱️✅ Contract review"
+    assert not chats.pinned()
+    chats.store.sessions.set_title("chat", "✅ Contract review")
+    chats.pass_()
+    assert chats.title() == "✅ Contract review"
+    assert chats.pinned()
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "Contract review"
+
+
+def test_the_worker_waits_until_mark_has_written_the_title_and_the_record(chats, mark, monkeypatch):
+    chats.reply("Approved?")
+    chats.pass_()
+    chats.reply("✅ Sent.")
+    sessions = type(chats.store.sessions)
+    write, started = sessions.set_title, []
+
+    def paused(self, *args, **kwargs):
+        done = write(self, *args, **kwargs)
+        if not started:  # the worker comes between the title and the record
+            started.append(threading.Thread(target=chats.pass_))
+            started[0].start()
+            started[0].join(0.5)
+        return done
+
+    monkeypatch.setattr(sessions, "set_title", paused)
+    mark("low")
+    started[0].join(10)
+    chats.pass_()
+    assert chats.title() == "🐌✅ Contract review"
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == "🐌 Contract review"
+
+
+@pytest.mark.parametrize("theirs", [True, False])
 @pytest.mark.parametrize("end", ["on", "off"])
 def test_an_eyes_status_of_an_earlier_version_becomes_done(chats, theirs, end):
     chats.reply("The show rate is 41%.")

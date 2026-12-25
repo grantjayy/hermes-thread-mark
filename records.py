@@ -76,6 +76,8 @@ class Records:
     def __init__(self, folder: Path) -> None:
         folder.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        # Held while a title and its record are read and written as one pair, by the worker or by /mark.
+        self.writing = threading.RLock()
         self._db = sqlite3.connect(folder / "status.sqlite3", check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA busy_timeout = 5000")
         self._db.execute("CREATE TABLE IF NOT EXISTS records (root TEXT PRIMARY KEY, data TEXT NOT NULL)")
