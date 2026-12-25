@@ -306,7 +306,10 @@ class Worker:
         chat = self._chat(db, chat_id, root)
         if chat is None:
             return
-        before = self._record(served.store, chat)
+        with self.records.writing:  # first of all, because this pass can stop early or fail
+            chat = self._chat(db, chat_id, root) or chat
+            self.records.notice(root, chat.title, chat.pinned)
+            before = self._record(served.store, chat)
         reply = self._last_reply(db, served.store, lineage) if chat.title else None
         record = (self._judge(db, served.store, chat, lineage, before, reply) if reply
                   else replace(before, reply_at=0.0, marked="", answers=None))
@@ -322,9 +325,9 @@ class Worker:
         chat = self._chat(db, chat_id, root)
         if chat is None or not self._active():
             return
+        noticed = self.records.notice(root, chat.title, chat.pinned) or before
         if reply and record != before and self._last_reply(db, served.store, lineage) != reply:
             return  # a newer reply came meanwhile
-        noticed = self.records.notice(root, chat.title, chat.pinned) or before
         waits = root in asked
         working, stopped = self._turn(db, served.store, lineage, reply)
         judged = verdict(record.marked, record.answers)
@@ -344,12 +347,8 @@ class Worker:
         marks, _, base = self.records.get(root).parts(chat.title)
         wants_pin = bool(base) and self.clock() - record.reply_at < OLD_SECONDS and (
             status == NEEDS_YOU or status == DONE and not auto_wait and "⏱" not in chat.title)
-        about, was_about = f"{status} {waits} {record.reply_at}", noticed.about()
-        # An earlier version noted an unpin without what it was about. It holds unless there is something new to do.
-        if not noticed.pin_about and noticed.pin_refused and noticed.reply_at == record.reply_at and (
-                status != NEEDS_YOU or noticed.written.status == NEEDS_YOU):
-            was_about = about
-        self._pin(served.store, chat, record, "low" not in marks and (waits or wants_pin), about, was_about)
+        self._pin(served.store, chat, record, "low" not in marks and (waits or wants_pin),
+                  f"{status} {waits} {record.reply_at}", noticed.about())
         if chat.source == "discord" and chat.title and not busy:
             on = self.discord_names()
             self._sync_thread(served, chat, chat.title if on else _plain(self.records.get(root), chat.title),

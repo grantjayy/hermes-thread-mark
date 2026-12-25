@@ -9,7 +9,8 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import NamedTuple
 
-from .titles import DONE, split_title
+from .judge import verdict
+from .titles import DONE, NEEDS_YOU, split_title
 
 
 class Written(NamedTuple):
@@ -63,9 +64,14 @@ class Record:
 
 
     def about(self) -> str:
-        """What the pin is about. Records of an earlier version do not say; it showed 👀 for what is ✅ now."""
-        status = DONE if self.written.status == "👀" else self.written.status
-        return self.pin_about or f"{status} False {self.reply_at}"
+        """What the pin is about. Records of an earlier version do not say, so it follows from their reply: a title
+        can be too long to show a status. A ✋ that the reply does not explain was a prompt."""
+        if self.pin_about:
+            return self.pin_about
+        shown = DONE if self.written.status == "👀" else self.written.status
+        judged = verdict(self.marked, self.answers).status
+        prompt = shown == NEEDS_YOU != judged
+        return f"{NEEDS_YOU if prompt else judged or shown} {prompt} {self.reply_at}"
 
     def typed_wait(self, title: str) -> bool | None:
         """Whether the person typed a ⏱️ in front of the title or took it out there, instead of with /mark. ``None``
@@ -138,9 +144,11 @@ class Records:
             return record
         changed: dict[str, object] = {}
         typed = record.typed_wait(title)
-        if typed is not None and (record.written.title or typed != record.manual_wait):
-            _, status, base = record.parts(title)
-            changed |= {"manual_wait": typed, "written": Written(title, title, status, base)}
+        if typed is not None:
+            changed["manual_wait"] = typed
+        if record.written.title and title not in (record.written.title, record.trying.title):
+            _, status, base = record.parts(title)  # a status that is gone from the title is no longer ours
+            changed["written"] = Written(title, title, status, base)
         if pinned is False and (record.pinned or record.pin_seen):
             changed |= {"pinned": False, "pin_seen": False, "pin_refused": True, "pin_about": record.about()}
         return self.change(root, **changed) if changed else record
