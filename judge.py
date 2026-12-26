@@ -133,8 +133,9 @@ def marked_status(reply: str, at: float) -> str:
 
 
 def nothing_new(reply: str, at: float) -> bool:
-    """Whether the agent closed the reply with a silence marker and states no status in it, as in "The rerun still
-    goes on. [SILENT]". Such a note on a background result changes nothing for the person."""
+    """Whether the agent closed the reply with a silence marker on a line of its own and states no status in it, as in
+    "The rerun still goes on." with "[SILENT]" below. Such a note on a background result changes nothing for the
+    person. A marker inside a line is prose, as everywhere in Hermes."""
     from gateway.response_filters import strip_trailing_silence_marker
 
     said = strip_trailing_silence_marker(reply)
