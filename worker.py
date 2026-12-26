@@ -280,7 +280,12 @@ class Worker:
         """The newest reply as the person sees it. Hermes's own display rules decide what is shown: not a hidden
         draft, an undone turn or a compaction summary. A silent wake, a note that nothing is new and the partial
         text of a stopped turn are no replies either."""
-        from agent.compaction_display import project_compaction_message_for_display
+        try:
+            from agent.compaction.compaction_display import project_compaction_message_for_display
+        except ModuleNotFoundError as error:  # Hosts before the compaction package move.
+            if error.name not in {"agent.compaction", "agent.compaction.compaction_display"}:
+                raise
+            from agent.compaction_display import project_compaction_message_for_display
         from gateway.response_filters import is_intentional_silence_response, strip_trailing_silence_marker
         from gateway.session_controls import model_only
         from session_rules.turns import flatten_message_text
