@@ -19,7 +19,7 @@ from discord import MessageType
 from test_mark import _session_store, plugin  # noqa: F401 -- fixture
 
 NOW = 1_800_000_000.0
-CALM = {"asks": 0.0, "waiting": 0.0, "outside": 0.0}
+CALM = {"asks": 0.0, "outside": 0.0}
 
 
 class Chats:
@@ -126,12 +126,87 @@ def test_a_chat_moves_through_its_states(chats):
     ("Operation interrupted: waiting for model response (4.2s elapsed).", CALM, "⚠️"),
     ("Which one do you want?", {**CALM, "asks": 0.8}, "✋"),
     ("I would pick the first.", {**CALM, "asks": 0.79}, "✅"),
-    ("The build runs now.", {**CALM, "waiting": 0.5}, "⏳"),
+    ("The kit costs $11,000. I scheduled a price check for the 5th of each month.", CALM, "✅"),
+    ("⚠️ No reply: session storage was busy. Some tools may have run.", {**CALM, "asks": 0.9}, "⚠️"),
+    ("⏳ Nothing needs you.\n\n**Waiting on**: the trial. Expected: 3 days.", CALM, "✅"),
+    ("Merged.\n\n**Waiting on**: Monday's comparison. Expected: days.", CALM, "✅"),
+    # A question counts also when the reply ends in a waiting line, or says first that it needs nothing.
+    ("I still need your yes or no.\n\n**Waiting on**: the test. Expected: 2 hours.", {**CALM, "asks": 0.9}, "✋"),
+    ("I still need your yes or no.\n\n**Waiting on**: the builds. Expected: days.", {**CALM, "asks": 0.9}, "✋"),
+    ("⏳ Nothing needs you.\n\n## Decisions\n\nApproved?", CALM, "✋"),
+    ("⏳ Build in progress.\n✋ Can I release it?\n\n**Waiting on**: the check. Expected: 20 minutes.", CALM, "✋"),
+    ("⏳ Running.\n\n**Waiting on**: the build. Expected: 20 minutes.\n**Waiting on**: the vendor. Expected: 3 days.",
+     CALM, "⏳"),
+    ("⏳ Running.\n\n**Waiting on**: the vendor. Expected: 3 days.\n**Waiting on**: the build.", CALM, "⏳"),
+    ("⏳ Sent.\n\n**Waiting on**: the bank. Expected: 3 days.\n**Waiting on**: the vendor. Expected: days.", CALM, "✅"),
+    ("⏳ Nothing needs you.\n\n## Decisions\n\nNone open for you.", CALM, "⏳"),
+    ("⏳ Sent.\n\n**Waiting on** the check. Expected: 3 days.", CALM, "✅"),
+    ("⏳ Sent.\n\n- **Waiting on external work:** keep it open.\n\n**Waiting on**: the check. Expected: 3 days.", CALM, "✅"),
 ])
 def test_status_of_a_reply(chats, reply, answers, status):
     chats.answers = answers
     chats.reply(reply)
     assert chats.title() == f"{status} Contract review"
+
+
+@pytest.mark.parametrize("expected, status", [
+    # Phrased like real replies.
+    ("20 minutes.", "⏳"), ("an hour or two.", "⏳"), ("1–2 hours.", "⏳"), ("10–12 hours.", "⏳"), ("hours", "⏳"),
+    ("overnight.", "⏳"), ("9:05 AM Central today.", "⏳"), ("by 8 PM Central. I'll test it then.", "⏳"),
+    ("hours, possibly tomorrow.", "⏳"), ("about an hour, and days for the vendor.", "⏳"),
+    ("hours. Watch `w_1a2b` wakes me Tuesday at 9 AM Central if they do not answer.", "⏳"),
+    ("January 15 at 6 PM.", "⏳"), ("Friday at 6 PM.", "⏳"), ("Fri at 6 PM.", "⏳"), ("2027-01-15, 18:00.", "⏳"), ("Jan. 15, late.", "⏳"),
+    ("3 days for the vendor; 20 minutes for CI.", "⏳"), ("9 a.m. today.", "⏳"), ("unclear. Next check in 10 minutes.", "⏳"),
+    ("unknown, as nobody has given a time.", "⏳"),
+    ("days.", "✅"), ("3 days.", "✅"), ("1–2 business days.", "✅"), ("within a day.", "✅"), ("about 16 hours.", "✅"),
+    ("up to 36 hours for the worker turns; the rest has no date yet.", "✅"), ("a 36-hour window.", "✅"),
+    ("about 10:15 AM tomorrow.", "✅"), ("Tuesday morning.", "✅"), ("next check by December 23.", "✅"),
+    ("3 days from today.", "✅"), ("24 hours and 15 minutes.", "✅"), ("2 days, 3 hours.", "✅"),
+    ("3 days. I started it today.", "✅"), ("2027-02-18 at 9 AM Central.", "✅"), ("Feb 18 at noon.", "✅"),
+    ("Feb. 18.", "✅"), ("Feb. 18 at noon. Scheduled today.", "✅"), ("next month.", "✅"), ("18 February.", "✅"), ("Friday, January 22.", "✅"), ("next Friday.", "✅"), ("Tue.", "✅"),
+    ("Monday, during business hours.", "✅"), ("Sunday evening, about 2 days.", "✅"),
+    ("days. Watch `w_1a2b` runs until January 4 at 9 AM Central.", "✅"),
+])
+@pytest.mark.parametrize("opening", ["⏳ Nothing needs you.\n\n", ""])
+def test_only_a_wait_that_ends_today_shows_the_hourglass(chats, opening, expected, status):
+    chats.now = datetime(2027, 1, 15, 12).timestamp()  # a Friday
+    chats.reply(f"{opening}Done for now.\n\n**Waiting on**: the results. Expected: {expected}")
+    assert chats.title() == f"{status} Contract review"
+    assert chats.pinned() is (status == "✅")
+
+
+def test_a_reply_that_an_earlier_version_read_by_other_rules_is_read_again(chats):
+    chats.reply("⏳ Nothing needs you.\n\n**Waiting on**: the trial. Expected: 3 days.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "⏳ Contract review")
+    shown = chats.records.get("chat").written._replace(title="⏳ Contract review", wanted="⏳ Contract review", status="⏳")
+    chats.records.change("chat", marked="⏳", written=shown, pinned=False, pin_seen=False, pin_refused=False,
+                         pin_about=f"⏳ False {chats.now}", answers={**CALM, "waiting": 1.0})
+    chats.store.sessions.set_pinned("chat", False)
+    asked = len(chats.asked)
+    assert chats.title() == "✅ Contract review"
+    assert chats.pinned()
+    assert len(chats.asked) == asked
+
+
+@pytest.mark.parametrize("reply, status", [
+    ("⏳ Nothing needs you.\n\n**Waiting on**: the review. Expected: hours.", "⚠️"),
+    ("⏳ Nothing needs you.\n\n**Waiting on**: the trial. Expected: 3 days.", "✅"),
+    ("Approved?", "✋"),
+])
+def test_a_reset_ends_the_work_that_a_chat_waited_for(chats, reply, status):
+    chats.reply(reply)
+    before = chats.title()
+    chats.now += 5
+    chats.sql("UPDATE sessions SET ended_at = ?, end_reason = 'ws_orphan_reap' WHERE id = 'chat'", chats.now)
+    assert chats.title() == before
+    chats.sql("UPDATE sessions SET end_reason = 'session_reset' WHERE id = 'chat'")
+    assert chats.title() == f"{status} Contract review"
+    chats.turn("started")  # the person goes on in the old chat
+    assert chats.title() == "⏳ Contract review"
+    chats.reply("⏳ Running.")
+    chats.turn("terminal", "completed")
+    assert chats.title() == "⏳ Contract review"
 
 
 def test_a_finished_chat_is_pinned_until_the_person_unpins_it_or_goes_on(chats):
@@ -164,7 +239,7 @@ def test_reading_a_chat_or_time_passing_changes_nothing(chats, reply, status):
 
 
 @pytest.mark.parametrize("wait", ["mark", "watch", "reply"])
-def test_a_finished_chat_that_waits_on_someone_is_not_pinned(chats, plugin, monkeypatch, wait):  # noqa: F811
+def test_a_finished_chat_that_waits_on_someone_is_pinned_until_the_person_unpins_it(chats, plugin, monkeypatch, wait):  # noqa: F811
     import gateway.run as gateway_run
 
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
@@ -179,11 +254,14 @@ def test_a_finished_chat_that_waits_on_someone_is_not_pinned(chats, plugin, monk
         chats.answers = {**CALM, "outside": 0.99}
         chats.reply("✅ Sent. Sam must still sign.")
     assert chats.title() == "⏱️✅ Contract review"
-    assert not chats.pinned()
-    chats.answers = CALM
-    chats.reply("Approved?")
+    assert chats.pinned()
+    chats.store.sessions.set_pinned("chat", False)
     chats.pass_()
-    assert chats.pinned()  # a question is pinned also while the chat waits
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("✅ They answered.")
+    chats.pass_()
+    assert chats.pinned()
 
 
 @pytest.mark.parametrize("reply, status", [("✅ Sent.", "✅"), ("Approved?", "✋")])
@@ -277,10 +355,8 @@ def test_a_wait_typed_into_the_title_is_the_persons(chats):
     chats.pass_()
     chats.store.sessions.set_title("chat", "⏱️✅ Bid")
     assert chats.title() == "⏱️✅ Bid"
-    assert not chats.pinned()
     chats.store.sessions.set_title("chat", "✅ Review ⏱️")
     chats.pass_()
-    assert not chats.pinned()
     chats.off()
     assert chats.store.sessions.get_title("chat").endswith("Review ⏱️")
 
@@ -462,7 +538,7 @@ def test_a_typed_wait_is_noted_before_anything_is_written(chats, mark, seen, the
         chats.reply("✅ Sent again.")
         top = "🔺" if then == "mark" else ""
         assert chats.title() == f"{top}⏱️✅ Contract review"
-        assert not chats.pinned()
+        assert chats.pinned()
         chats.store.sessions.set_title("chat", f"{top}✅ Contract review")
         mark("repeat")
         assert chats.title() == f"{top}✅ Contract review".replace("✅", "🔁✅")
@@ -599,7 +675,7 @@ def test_a_wait_in_a_new_title_is_theirs_after_an_old_one_was_cleared(chats, mar
         mark("top")
     chats.pass_()
     chats.pass_()
-    assert not chats.pinned()
+    assert chats.pinned()
     chats.off()
     assert chats.store.sessions.get_title("chat") == ("🔺" if marked else "") + "⏱️ Mine"
 
@@ -663,7 +739,7 @@ def test_a_wait_in_a_new_title_is_theirs_also_when_nothing_else_is_known(chats):
     chats.reply("✅ Sent.")
     chats.turn("terminal", "completed")
     chats.pass_()
-    assert not chats.pinned()
+    assert chats.pinned()
     chats.off()
     assert chats.store.sessions.get_title("chat") == "⏱️ Mine"
 
@@ -875,7 +951,7 @@ def test_a_wait_typed_in_and_taken_out_again(chats, between):
         assert chats.title() == "⏱️✋ Contract review"
         chats.reply("✅ Sent again.")
         assert chats.title() == "⏱️✅ Contract review"
-    assert not chats.pinned()
+    assert chats.pinned()
     chats.store.sessions.set_title("chat", "✅ Contract review")
     chats.pass_()
     assert chats.title() == "✅ Contract review"
@@ -1163,7 +1239,7 @@ def test_a_mark_right_after_compression_keeps_one_status_and_our_pin(chats, plug
     assert chats.title("tip") == "⏱️✋ Contract review"
     chats.reply("✅ Done.", "tip")
     assert chats.title("tip") == "⏱️✅ Contract review"
-    assert not chats.pinned("tip")
+    assert chats.pinned("tip")
 
 
 def test_after_compression_the_new_transcript_follows_the_same_queue(chats):
@@ -2444,7 +2520,7 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             assert sum(front.count(s) for s in ("✋", "⏳", "✅", "⚠️")) <= 1, title
             if len(words) in (0, 100):
                 pass  # no room to show what the pin is for
-            elif "🐌" in front or not ("✋" in front or "✅" in front and "⏱️" not in front):
+            elif "🐌" in front or not ("✋" in front or "✅" in front):
                 assert chats.pinned(tip) == theirs, title
             else:
                 assert chats.pinned(tip) or chats.records.get("chat").pin_refused, title
@@ -2507,7 +2583,12 @@ def phone(chats, monkeypatch):
     ("Contract review", "✅ Sent.", True),
     ("Contract review", "⏳ Nothing needs you.", False),
     ("🐌 Contract review", "Approved?", False),
-    ("⏱️ Contract review", "✅ Sent.", False),
+    ("Contract review", "⏳ Nothing needs you.\n\n**Waiting on**: the trial. Expected: 3 days.", True),
+    ("Contract review", "Merged.\n\n**Waiting on**: the build. Expected: minutes.", False),
+    ("Contract review", "⚠️ No reply: session storage was busy.", False),
+    ("Contract review", "⏳ Build in progress.\n✋ Can I release it?\n\n**Waiting on**: the check. Expected: 20 minutes.",
+     True),
+    ("⏱️ Contract review", "✅ Sent.", True),
     ("⏱️ Contract review", "Approved?", True),
 ])
 @pytest.mark.parametrize("own_pin", [True, False])
@@ -2526,29 +2607,29 @@ def test_only_a_reply_that_earns_a_pin_notifies(chats, phone, mark, title, text,
 @pytest.mark.parametrize("held", [True, False])
 @pytest.mark.parametrize("before, text", [
     ("Approved? Not yet.\n**Waiting on**: the build.", "Approved?"),
-    ("✅ Sent.", "✅ Sent."),
+    ("Still yes or no?\n**Waiting on**: the build.", "Still yes or no?\n**Waiting on**: the build."),
     ("Built. " * 300 + "\n**Waiting on**: the release.", "Built. " * 300 + "\n✋ Approve the release?"),
 ])
 def test_a_reply_is_not_judged_by_an_earlier_one(chats, phone, before, text, held):
-    if before == text:
-        chats.worker._outside_watches = lambda: {"chat"}
     chats.reply(before)
     chats.pass_()
-    chats.worker._outside_watches = set
+    chats.answers = {**CALM, "asks": 0.9}
     row = phone.reply(text, held=held)
     if held:
         chats.pass_()
         time.sleep(0.3)
-        assert phone.sent == ([] if before == text else [text[:1500]])  # ✋ speaks for itself, ✅ can have a ⏱️
+        assert phone.sent == ([] if before == text else [text[:1500]])  # only behind a waiting line can a question hide
         chats.sql("UPDATE messages SET display_kind = NULL WHERE id = ?", row)
     chats.pass_()
     assert phone.wait() == [text[:1500]]
 
 
-@pytest.mark.parametrize("answers, notifies", [({**CALM, "waiting": 1.0}, False), ({**CALM, "asks": 1.0}, True)])
+@pytest.mark.parametrize("answers, notifies", [(CALM, False), ({**CALM, "asks": 1.0}, True)])
 @pytest.mark.parametrize("text, stored", [
-    ("I texted +1 512 555 0100 about it.", "I texted [PHONE] about it."),
-    ("The first part, which was cut off. And the rest.", "And the rest."),
+    ("I texted +1 512 555 0100 about it.\n**Waiting on**: the build.",
+     "I texted [PHONE] about it.\n**Waiting on**: the build."),
+    ("The first part, which was cut off. And the rest.\n**Waiting on**: the build.",
+     "And the rest.\n**Waiting on**: the build."),
 ])
 def test_a_reply_that_is_stored_differently_has_the_same_verdict(chats, phone, answers, notifies, text, stored):
     chats.answers = answers
@@ -2557,9 +2638,16 @@ def test_a_reply_that_is_stored_differently_has_the_same_verdict(chats, phone, a
     assert phone.wait() == ([text] if notifies else [])
 
 
+@pytest.mark.parametrize("asks", [0.0, 1.0])
+def test_a_question_that_only_jev_finds_behind_an_hourglass_notifies(chats, phone, asks):
+    chats.answers = {**CALM, "asks": asks}
+    phone.reply("⏳ Still building. I need your yes or no on the index first.")
+    chats.pass_()
+    assert (chats.pinned(), len(phone.wait())) == (bool(asks), int(asks))
+
+
 def test_a_question_in_the_first_part_of_a_reply_notifies(chats, phone):
     text = "**✋ Call the insurer** before 10 PM.\n\nThe build runs."
-    chats.answers = {**CALM, "waiting": 1.0}
     phone.reply(text, stored="The build runs.")
     chats.pass_()
     assert phone.wait() == [text]
@@ -2578,6 +2666,7 @@ def test_a_turn_without_a_reply_of_its_own_is_not_judged_by_an_earlier_one(chats
 @pytest.mark.parametrize("text, notifies", [
     ("Built. " * 211 + "\n**Waiting on**: CI to finish.\n\n✋ Approve the rollback?", True),
     ("⏳ " + "Built. " * 300, False),
+    ("⚠️ No reply: session storage was busy.", False),
     ("Built.\n**Waiting on**: CI to finish.", False),
 ])
 def test_a_turn_that_ended_during_a_reload_is_judged_by_what_is_certain(chats, phone, text, notifies):
@@ -2588,12 +2677,27 @@ def test_a_turn_that_ended_during_a_reload_is_judged_by_what_is_certain(chats, p
 def test_a_closing_silence_marker_does_not_hide_that_a_reply_waits(chats, phone):
     phone.gate.wait = 1.5
     phone.reply("The first round passed.\n**Waiting on**: the build.\n\nNO_REPLY")
+    chats.pass_()
     assert phone.wait() == []
 
 
+@pytest.mark.parametrize("before, status", [("⏳ Running.", "⏳"), ("Approved?", "✋"), ("✅ Sent.", "✅")])
+def test_a_note_that_nothing_is_new_changes_nothing(chats, phone, before, status):
+    phone.reply(before)
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    sent, asked = len(phone.wait()), len(chats.asked)
+    phone.reply("That was the first run. The rerun still goes on.\n\n[SILENT]")
+    assert chats.title() == f"{status} Contract review"
+    assert (chats.pinned(), len(phone.wait()), len(chats.asked)) == (False, sent, asked)
+    phone.reply("The rerun failed.\n\n✋ Shall I repair it?\n\n[SILENT]")
+    assert chats.title() == "✋ Contract review"
+    assert (chats.pinned(), len(phone.wait())) == (True, sent + 1)
+
+
 def test_a_held_reply_that_waits_stays_quiet(chats, phone):
-    chats.answers = {**CALM, "waiting": 1.0}
-    row = phone.reply("I am still waiting for the build.", held=True)
+    row = phone.reply("The first round passed.\n**Waiting on**: the build.", held=True)
     chats.pass_()
     time.sleep(0.7)
     assert phone.sent == []
@@ -2609,10 +2713,9 @@ def test_a_question_behind_the_end_of_the_preview_notifies(chats, phone):
     assert phone.wait() == [text[:1500]]
 
 
-@pytest.mark.parametrize("text, notifies", [("✋ Pick a time.", True), ("The build is running.", False)])
+@pytest.mark.parametrize("text, notifies", [("✋ Pick a time.", True), ("Merged.\n**Waiting on**: the build.", False)])
 def test_a_reply_is_judged_by_itself(chats, phone, text, notifies):
     """Neither its own turn that still closes, nor the next turn or an open prompt, changes what it earns."""
-    chats.answers = {**CALM, "waiting": 1.0}
     chats.turn("started")
     chats.open = {"chat": ["approval"]}
     phone.reply(text)
@@ -2636,10 +2739,9 @@ def test_a_reply_without_a_verdict_notifies_unless_it_waits(chats, phone):
                                     "⏳ A reply of another profile."]
 
 
-def test_a_finished_reply_during_an_outside_watch_stays_quiet_when_jev_is_down(chats, phone):
-    chats.worker._outside_watches = lambda: {"chat"}
+def test_a_reply_that_ends_in_a_wait_stays_quiet_when_jev_is_down(chats, phone):
     chats.answers = RuntimeError("down")
-    phone.reply("✅ Sent to the vendor.")
+    phone.reply("Merged.\n**Waiting on**: the build.")
     chats.pass_()
     assert phone.wait() == []
 
