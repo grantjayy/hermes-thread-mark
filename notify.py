@@ -15,7 +15,7 @@ from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from .judge import marked_status
-from .titles import NEEDS_YOU, WAITING
+from .titles import STOPPED, WAITING
 
 logger = logging.getLogger(__name__)
 
@@ -117,9 +117,12 @@ class PinnedOnly:
         if prompt:  # an open prompt pins every chat that can have a pin
             return True
         marked = marked_status(answer.text)
-        if marked in (WAITING, NEEDS_YOU):  # the reply says it itself, ✋ also in a part that is stored apart
-            return marked == NEEDS_YOU
-        if sender is None or not answer.at:
+        if marked not in (WAITING, STOPPED):  # whatever the worker finds, it is ✋ or ✅
+            return True
+        known = sender is not None and answer.at
+        if marked == WAITING and (answer.text.startswith(WAITING) or not known):
+            return False  # without ⏳ in front it can still ask something, which the worker finds out
+        if not known:
             return True
         # Hermes shows the answer to a background result only after the turn, so the worker can see it a moment later.
         key = sender.root, answer.at

@@ -75,6 +75,7 @@ class Chat:
     parent: str
     session_key: str
     group: str = ""  # the Telegram group it is in, for the settings to allow
+    reset_at: float = 0.0  # when /new ended it and took its running work along
 
 
 class Worker:
@@ -224,13 +225,15 @@ class Worker:
     def _chat(self, db: sqlite3.Connection, chat_id: str, root: str) -> Chat | None:
         """The chat as it is now, or ``None`` once it is archived, hidden or not a person's. Reads only the database."""
         row = db.execute("SELECT id, source, title, pinned, parent_session_id, session_key, chat_id,"
-                         f" chat_type FROM sessions WHERE id = ? AND {_ELIGIBLE}", (chat_id,)).fetchone()
+                         " chat_type, CASE WHEN end_reason = 'session_reset' THEN ended_at END AS reset_at"
+                         f" FROM sessions WHERE id = ? AND {_ELIGIBLE}", (chat_id,)).fetchone()
         if row is None:
             return None
         return Chat(id=row["id"], root=root, source=row["source"], title=row["title"] or "", pinned=bool(row["pinned"]),
                     parent=row["parent_session_id"] or "",
                     session_key=row["session_key"] or "",
-                    group=row["chat_id"] or "?" if row["source"] == "telegram" and row["chat_type"] != "dm" else "")
+                    group=row["chat_id"] or "?" if row["source"] == "telegram" and row["chat_type"] != "dm" else "",
+                    reset_at=row["reset_at"] or 0.0)
 
     def _allowed(self, db: sqlite3.Connection, chat_id: str, root: str) -> Chat | None:
         """The chat as it is now, when the settings allow it: a Telegram group with other members is not the owner's
@@ -376,6 +379,8 @@ class Worker:
                 self.records.notice(root, chat.title, chat.pinned)
             before = self._record(served.store, chat)
         reply = self._last_reply(db, served.store, lineage)
+        if reply and reply.at == before.reply_at:  # an earlier version can have read the same reply by other rules
+            before = replace(before, marked=marked_status(reply.text))
         if reply and before.parts(chat.title)[2]:
             record = self._judge(db, served.store, chat, lineage, before, reply)
         elif reply and reply.at != before.reply_at:  # nothing of an untitled chat is sent; Jev is due once it has a title
@@ -402,6 +407,8 @@ class Worker:
         waits = root in asked
         working, stopped = self._turn(db, served.store, lineage, reply)
         judged = verdict(record.marked, record.answers)
+        if reply and judged.status == WAITING and chat.reset_at > reply.at:
+            stopped = True  # what the reply waits for reports to the chat that /new opened
         status = (NEEDS_YOU if waits else WAITING if working else STOPPED if stopped else judged.status if reply else "")
         auto_wait = judged.outside or not outside.isdisjoint((*lineage, chat.session_key))
         # Only what this pass judged is saved; /mark and the writes below own the other fields.
@@ -418,14 +425,12 @@ class Worker:
         marks, _, base = self.records.get(root).parts(chat.title)
         # An old result gets no new pin, but time alone never takes one away.
         recent = self.clock() - record.reply_at < OLD_SECONDS or record.pinned and chat.pinned
-        wants_pin = bool(base) and recent and (
-            status == NEEDS_YOU or status == DONE and not auto_wait and "⏱" not in chat.title)
+        wants_pin = bool(base) and recent and status in (NEEDS_YOU, DONE)
         wants_pin = "low" not in marks and (waits or wants_pin)
         self._pin(served.store, chat, record, wants_pin, f"{status} {waits} {record.reply_at}", noticed.about())
         if reply and (judged.status or record.ask_failures or "low" in marks):
             # What the reply earns by itself: an open prompt or the next turn does not change that.
-            waiting = auto_wait or "⏱" in chat.title
-            earns = "low" not in marks and (judged.status == NEEDS_YOU or judged.status == DONE and not waiting)
+            earns = "low" not in marks and judged.status in (NEEDS_YOU, DONE)
             self.push.report(root, reply.at, earns if judged.status or "low" in marks else None)
         if chat.source == "discord" and chat.title and not busy:
             on = self.discord_names()
