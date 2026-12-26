@@ -15,7 +15,7 @@ from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from .judge import marked_status, nothing_new
-from .titles import STOPPED, WAITING
+from .titles import DONE, NEEDS_YOU, STOPPED, WAITING
 
 logger = logging.getLogger(__name__)
 
@@ -116,17 +116,18 @@ class PinnedOnly:
         if answer.quiet:
             return False
         marked = marked_status(answer.text, answer.at or time.time())
-        if marked not in (WAITING, STOPPED):  # whatever the worker finds, it is ✋ or ✅
+        if marked == NEEDS_YOU:  # the reply says it itself, also in a part that is stored apart
             return True
         if sender is None or not answer.at:
-            return False
+            return marked in (DONE, "")
         # Hermes shows the answer to a background result only after the turn, so the worker can see it a moment later.
         key = sender.root, answer.at
         with self._changed:
             self._changed.wait_for(lambda: self.closed or key in self._verdicts, self.wait)
             verdict = self._verdicts.get(key)
-        # It can still ask something, which only the worker finds out. Without its answer the reply's own word counts.
-        return verdict if verdict is not None else marked == WAITING and not answer.text.startswith(WAITING)
+        # Only the worker finds out whether the chat waits or a waiting reply still asks something. Without its answer
+        # the reply's own word counts.
+        return verdict if verdict is not None else marked != STOPPED and not answer.text.startswith(WAITING)
 
     def _sender(self, session_id: str, kind: str) -> Sender | None:
         try:

@@ -410,8 +410,9 @@ class Worker:
         if reply and judged.status == WAITING and chat.reset_at > reply.at:
             stopped = True  # what the reply waits for reports to the chat that /new opened
         status = (NEEDS_YOU if waits else WAITING if working else STOPPED if stopped else judged.status if reply else "")
+        later = judged.status == DONE and record.marked == LATER
         auto_wait = (judged.outside or not outside.isdisjoint((*lineage, chat.session_key))
-                     or status == DONE and record.marked == LATER)
+                     or later and status == DONE)
         # Only what this pass judged is saved; /mark and the writes below own the other fields.
         stored = self.records.get(root)
         first = {} if stored and not stored.idle else {"written": before.written, "found_wait": before.found_wait}
@@ -426,12 +427,13 @@ class Worker:
         marks, _, base = self.records.get(root).parts(chat.title)
         # An old result gets no new pin, but time alone never takes one away.
         recent = self.clock() - record.reply_at < OLD_SECONDS or record.pinned and chat.pinned
-        wants_pin = bool(base) and recent and status in (NEEDS_YOU, DONE)
+        waiting = auto_wait or later or "⏱" in chat.title
+        wants_pin = bool(base) and recent and (status == NEEDS_YOU or status == DONE and not waiting)
         wants_pin = "low" not in marks and (waits or wants_pin)
         self._pin(served.store, chat, record, wants_pin, f"{status} {waits} {record.reply_at}", noticed.about())
         if reply and (judged.status or record.ask_failures or "low" in marks):
             # What the reply earns by itself: an open prompt or the next turn does not change that.
-            earns = "low" not in marks and judged.status in (NEEDS_YOU, DONE)
+            earns = "low" not in marks and (judged.status == NEEDS_YOU or judged.status == DONE and not waiting)
             self.push.report(root, reply.at, earns if judged.status or "low" in marks else None)
         if chat.source == "discord" and chat.title and not busy:
             on = self.discord_names()
