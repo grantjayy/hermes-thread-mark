@@ -125,8 +125,10 @@ def marked_status(reply: str, at: float) -> str:
     waiting = LATER if _waits_for_another_day(text, at) else WAITING
     if text.startswith(WAITING):  # it wins over a ✋ that the reply only talks about, but not over a question
         return NEEDS_YOU if _ASKED.search(text) else waiting
-    if _DECISIONS.search(text) or _APPROVED.search(text) or _HAND_LINE.search(text):
+    if _DECISIONS.search(text) or _APPROVED.search(text) or _ASKED.search(text):
         return NEEDS_YOU
+    if _HAND_LINE.search(text):  # behind an opening ✅ it is often only mentioned, as in a list of what each emoji means
+        return "" if text.startswith(DONE) else NEEDS_YOU
     if _WAITING_LINE.match(text.splitlines()[-1]):
         return waiting
     return DONE if text.startswith(DONE) else ""

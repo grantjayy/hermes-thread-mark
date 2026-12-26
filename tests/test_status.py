@@ -142,6 +142,10 @@ def test_a_chat_moves_through_its_states(chats):
     ("⏳ Nothing needs you.\n\n## Decisions\n\nNone open for you.", CALM, "⏳"),
     ("⏳ Sent.\n\n**Waiting on** the check. Expected: 3 days.", CALM, "⏱️✅"),
     ("⏳ Sent.\n\n- **Waiting on external work:** keep it open.\n\n**Waiting on**: the check. Expected: 3 days.", CALM, "⏱️✅"),
+    # An emoji key is no request. Behind an opening ✅ Jev says whether a line with ✋ is one.
+    ("✅ Fixed.\n\n- **⏳:** it works.\n- **✋:** it needs you.", CALM, "✅"),
+    ("✅ Sent.\n\n✋ Call the insurer before 10 PM.", {**CALM, "asks": 0.9}, "✋"),
+    ("✅ Sent.\n\n✋ Shall I call the insurer?", CALM, "✋"),
 ])
 def test_status_of_a_reply(chats, reply, answers, status):
     chats.answers = answers
@@ -172,7 +176,7 @@ def test_only_a_wait_that_ends_today_shows_the_hourglass(chats, opening, expecte
     chats.now = datetime(2027, 1, 15, 12).timestamp()  # a Friday
     chats.reply(f"{opening}Done for now.\n\n**Waiting on**: the results. Expected: {expected}")
     assert chats.title() == f"{'⏱️' if status == '✅' else ''}{status} Contract review"
-    assert chats.pinned() is (status == "✅")
+    assert not chats.pinned()
 
 
 def test_a_reply_that_an_earlier_version_read_by_other_rules_is_read_again(chats):
@@ -185,7 +189,7 @@ def test_a_reply_that_an_earlier_version_read_by_other_rules_is_read_again(chats
     chats.store.sessions.set_pinned("chat", False)
     asked = len(chats.asked)
     assert chats.title() == "⏱️✅ Contract review"
-    assert chats.pinned()
+    assert not chats.pinned()
     assert len(chats.asked) == asked
 
 
@@ -215,8 +219,7 @@ DAYS = "⏳ Nothing needs you.\n\n**Waiting on**: Monday's comparison. Expected:
 def test_a_wait_for_another_day_shows_until_the_chat_goes_on(chats, mark):
     chats.reply(DAYS)
     assert chats.title() == "⏱️✅ Contract review"
-    assert chats.pinned()
-    chats.store.sessions.set_pinned("chat", False)
+    assert not chats.pinned()
     chats.now += 5 * 86400
     assert chats.title() == "⏱️✅ Contract review"
     assert not chats.pinned()
@@ -239,8 +242,8 @@ def test_a_chat_that_the_earlier_version_showed_without_its_wait_gets_it(chats):
     title = "✅ Contract review"
     chats.store.sessions.set_title("chat", title)
     shown = chats.records.get("chat").written._replace(title=title, wanted=title)
-    chats.records.change("chat", auto_wait=False, written=shown)
-    chats.store.sessions.set_pinned("chat", False)  # they have seen the result
+    chats.records.change("chat", auto_wait=False, written=shown, pinned=True, pin_seen=True)
+    chats.store.sessions.set_pinned("chat", True)
     asked = len(chats.asked)
     assert chats.title() == "⏱️✅ Contract review"
     assert not chats.pinned()
@@ -280,7 +283,7 @@ def test_reading_a_chat_or_time_passing_changes_nothing(chats, reply, status):
 
 
 @pytest.mark.parametrize("wait", ["mark", "watch", "reply"])
-def test_a_finished_chat_that_waits_on_someone_is_pinned_until_the_person_unpins_it(chats, plugin, monkeypatch, wait):  # noqa: F811
+def test_a_finished_chat_that_waits_on_someone_is_not_pinned(chats, plugin, monkeypatch, wait):  # noqa: F811
     import gateway.run as gateway_run
 
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
@@ -295,14 +298,11 @@ def test_a_finished_chat_that_waits_on_someone_is_pinned_until_the_person_unpins
         chats.answers = {**CALM, "outside": 0.99}
         chats.reply("✅ Sent. Sam must still sign.")
     assert chats.title() == "⏱️✅ Contract review"
-    assert chats.pinned()
-    chats.store.sessions.set_pinned("chat", False)
-    chats.pass_()
-    chats.pass_()
     assert not chats.pinned()
-    chats.reply("✅ They answered.")
+    chats.answers = CALM
+    chats.reply("Approved?")
     chats.pass_()
-    assert chats.pinned()
+    assert chats.pinned()  # a question is pinned also while the chat waits
 
 
 @pytest.mark.parametrize("reply, status", [("✅ Sent.", "✅"), ("Approved?", "✋")])
@@ -579,7 +579,7 @@ def test_a_typed_wait_is_noted_before_anything_is_written(chats, mark, seen, the
         chats.reply("✅ Sent again.")
         top = "🔺" if then == "mark" else ""
         assert chats.title() == f"{top}⏱️✅ Contract review"
-        assert chats.pinned()
+        assert not chats.pinned()
         chats.store.sessions.set_title("chat", f"{top}✅ Contract review")
         mark("repeat")
         assert chats.title() == f"{top}✅ Contract review".replace("✅", "🔁✅")
@@ -716,7 +716,7 @@ def test_a_wait_in_a_new_title_is_theirs_after_an_old_one_was_cleared(chats, mar
         mark("top")
     chats.pass_()
     chats.pass_()
-    assert chats.pinned()
+    assert not chats.pinned()
     chats.off()
     assert chats.store.sessions.get_title("chat") == ("🔺" if marked else "") + "⏱️ Mine"
 
@@ -780,7 +780,7 @@ def test_a_wait_in_a_new_title_is_theirs_also_when_nothing_else_is_known(chats):
     chats.reply("✅ Sent.")
     chats.turn("terminal", "completed")
     chats.pass_()
-    assert chats.pinned()
+    assert not chats.pinned()
     chats.off()
     assert chats.store.sessions.get_title("chat") == "⏱️ Mine"
 
@@ -992,7 +992,7 @@ def test_a_wait_typed_in_and_taken_out_again(chats, between):
         assert chats.title() == "⏱️✋ Contract review"
         chats.reply("✅ Sent again.")
         assert chats.title() == "⏱️✅ Contract review"
-    assert chats.pinned()
+    assert not chats.pinned()
     chats.store.sessions.set_title("chat", "✅ Contract review")
     chats.pass_()
     assert chats.title() == "✅ Contract review"
@@ -1280,7 +1280,7 @@ def test_a_mark_right_after_compression_keeps_one_status_and_our_pin(chats, plug
     assert chats.title("tip") == "⏱️✋ Contract review"
     chats.reply("✅ Done.", "tip")
     assert chats.title("tip") == "⏱️✅ Contract review"
-    assert chats.pinned("tip")
+    assert not chats.pinned("tip")
 
 
 def test_after_compression_the_new_transcript_follows_the_same_queue(chats):
@@ -2566,7 +2566,7 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             assert sum(front.count(s) for s in ("✋", "⏳", "✅", "⚠️")) <= 1, title
             if len(words) in (0, 100):
                 pass  # no room to show what the pin is for
-            elif "🐌" in front or not ("✋" in front or "✅" in front):
+            elif "🐌" in front or not ("✋" in front or "✅" in front and "⏱️" not in front):
                 assert chats.pinned(tip) == theirs, title
             else:
                 assert chats.pinned(tip) or chats.records.get("chat").pin_refused, title
@@ -2668,12 +2668,14 @@ def test_every_loaded_copy_of_the_connector_gets_the_gate(phone, monkeypatch):
     ("Contract review", "✅ Sent.", True),
     ("Contract review", "⏳ Nothing needs you.", False),
     ("🐌 Contract review", "Approved?", False),
-    ("Contract review", "⏳ Nothing needs you.\n\n**Waiting on**: the trial. Expected: 3 days.", True),
+    ("Contract review", "⏳ Nothing needs you.\n\n**Waiting on**: the trial. Expected: 3 days.", False),
+    ("Contract review", "Merged.\n\n**Waiting on**: the trial. Expected: 3 days.", False),
+    ("Contract review", "✅ Fixed.\n\n- **✋:** it needs you.", True),
     ("Contract review", "Merged.\n\n**Waiting on**: the build. Expected: minutes.", False),
     ("Contract review", "⚠️ No reply: session storage was busy.", False),
     ("Contract review", "⏳ Build in progress.\n✋ Can I release it?\n\n**Waiting on**: the check. Expected: 20 minutes.",
      True),
-    ("⏱️ Contract review", "✅ Sent.", True),
+    ("⏱️ Contract review", "✅ Sent.", False),
     ("⏱️ Contract review", "Approved?", True),
 ])
 @pytest.mark.parametrize("own_pin", [True, False])
@@ -2724,9 +2726,10 @@ def test_a_reply_that_is_stored_differently_has_the_same_verdict(chats, phone, a
 
 
 @pytest.mark.parametrize("asks", [0.0, 1.0])
-def test_a_question_that_only_jev_finds_behind_an_hourglass_notifies(chats, phone, asks):
+@pytest.mark.parametrize("wait", ["", "\n\n**Waiting on**: the trial. Expected: 3 days."])
+def test_a_question_that_only_jev_finds_behind_an_hourglass_notifies(chats, phone, asks, wait):
     chats.answers = {**CALM, "asks": asks}
-    phone.reply("⏳ Still building. I need your yes or no on the index first.")
+    phone.reply("⏳ Still building. I need your yes or no on the index first." + wait)
     chats.pass_()
     assert (chats.pinned(), len(phone.wait())) == (bool(asks), int(asks))
 
