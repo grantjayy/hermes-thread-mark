@@ -214,7 +214,7 @@ class Worker:
             helpers = set(_NOT_A_PERSONS) - AUTOMATIONS
             if row["hidden"] or row["source"] in helpers or row["made_by"] in helpers:
                 return Sender(lineage[0], False)
-        return Sender(lineage[0], "low" not in split_title(row["title"] or "")[0])
+        return Sender(lineage[0], "low" not in split_title(row["title"] or "", STATUSES)[0])
 
     @staticmethod
     def _asked(authority: Any) -> frozenset[str]:
@@ -699,7 +699,7 @@ def _plain(record: Record, title: str) -> str:
     """The title without what this plugin added, and without a status that the person put in its place: switched on
     again, that would count as part of the name."""
     if record.chosen is not None:
-        return compose_title(split_title(title)[0], "", record.parts(title)[2])
+        return compose_title(record.parts(title)[0], "", record.parts(title)[2])
     marks, _, base = record.parts(title)
     return compose_title([m for m in marks if m != "wait" or record.manual_wait or record.found_wait], "", base)
 

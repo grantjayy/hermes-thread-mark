@@ -124,7 +124,7 @@ def _mark(store: Any, session_id: str, words: list[str], records: Optional[Recor
             changed: dict = {"manual_wait": "wait" in wanted} if {"wait", "clear"} & set(words) else {}
             if record and not record.idle:
                 changed["written"] = Written(new_title, new_title, status, base)
-                if record.auto_wait and "wait" in active - wanted:
+                if (record.auto_wait or record.chosen is not None) and "wait" in active - wanted:
                     changed |= {"auto_wait": False, "chosen": status, "chosen_about": record.about()}
             if changed:
                 records.change(root, **changed)

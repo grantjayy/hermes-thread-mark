@@ -64,9 +64,8 @@ class Record:
         status we wrote is an edit of the words behind it."""
         for ours in (self.trying, self.written):
             if ours.title and ours.title == title:
-                return split_title(title)[0], ours.status, ours.base
+                return split_title(title, (ours.status,))[0], ours.status, ours.base
         return split_title(title, (self.written.status,))
-
 
     def about(self) -> str:
         """What the pin is about. Records of an earlier version do not say, so it follows from their reply: a title
@@ -81,15 +80,12 @@ class Record:
     def choice(self, title: str) -> tuple[bool, str, str] | None:
         """``(with ⏱️, status, base)`` when *title* is the person's edit of the emoji that this plugin showed: they
         took one off or put a status there. ``None`` when the emoji are as they were."""
-        ours, had = self.written, "wait" in split_title(self.written.title)[0]
+        ours, had = self.written, "wait" in split_title(self.written.title, STATUSES)[0]
         if not title:
             return None
         if not ours.status and self.chosen is None and split_title(title)[2] == ours.base:
             return None  # only a mark was changed, and the name can start with an emoji of its own
         marks, status, base = split_title(title, STATUSES)
-        behind, _, words = split_title(base)
-        if behind:  # typed as ✅⏱️
-            marks, base = marks + behind, words
         wait = "wait" in marks
         if status == ours.status and self.chosen is None and not (had and not wait and self.auto_wait):
             return None
@@ -101,7 +97,7 @@ class Record:
         ours = self.written
         if title == ours.title or title and title == self.trying.title:
             return None
-        (marks, status, base), had = self.parts(title), "wait" in split_title(ours.title)[0]
+        (marks, status, base), had = self.parts(title), "wait" in split_title(ours.title, (ours.status,))[0]
         edited = bool(status) or base == ours.base or not ours.status
         if "wait" in marks:
             return None if had and edited or self.found_wait and not ours.title else True

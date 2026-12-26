@@ -284,6 +284,34 @@ def test_an_emoji_the_person_takes_off_or_replaces_stays_so_until_something_new_
     assert chats.store.sessions.get_title("chat") == words
 
 
+@pytest.mark.parametrize("sweep", [True, False])
+@pytest.mark.parametrize("word", ["wait", "clear"])
+@pytest.mark.parametrize("reply, edit, shown", [
+    (DAYS, "✅⏱️ Bid", "⏱️✅ Bid"), ("✅ Sent.", "✅⏱️ Bid", "⏱️✅ Bid"), ("Approved?", "✅⏱️ Bid", "⏱️✅ Bid"),
+    ("Approved?", "⏱️⚠️ Bid", "⏱️⚠️ Bid")])
+def test_a_wait_typed_before_or_behind_the_status_can_be_taken_off(chats, mark, reply, edit, shown, word, sweep):
+    chats.reply(reply)
+    chats.pass_()
+    chats.store.sessions.set_title("chat", edit)
+    if sweep:
+        assert chats.title() == shown
+    assert mark(word) == "No marks on this chat."
+    assert chats.title() == shown.removeprefix("⏱️")
+    chats.reply("Approved?")
+    assert chats.title() == "✋ Bid"
+
+
+@pytest.mark.parametrize("edit", ["✋🐌 Bid", "🐌✋ Bid"])
+def test_a_low_mark_typed_behind_the_status_stays(chats, phone, mark, edit):
+    mark("low")
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", edit)
+    assert (chats.title(), chats.pinned()) == ("🐌✋ Bid", False)
+    phone.reply("Approved?")
+    assert (chats.title(), chats.pinned(), len(phone.wait())) == ("🐌✋ Bid", False, 0)
+
+
 def test_new_words_behind_a_changed_emoji_keep_it(chats):
     chats.reply("Approved?")
     chats.pass_()
