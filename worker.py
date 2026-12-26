@@ -25,7 +25,7 @@ from typing import Any, NamedTuple
 from .judge import LATER, ask_jev, marked_status, needs_jev, nothing_new, verdict
 from .notify import AUTOMATIONS, PinnedOnly, Sender
 from .records import Record, Records, Written
-from .titles import DONE, NEEDS_YOU, STATUSES, STOPPED, WAITING, compose_title, split_title
+from .titles import DONE, MARKS, NEEDS_YOU, STATUSES, STOPPED, WAITING, compose_title, split_title
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,7 @@ class Chat:
     parent: str
     session_key: str
     group: str = ""  # the Telegram group it is in, for the settings to allow
+    theirs: bool = False  # a person gave the title, not Hermes
     reset_at: float = 0.0  # when /new ended it and took its running work along
 
 
@@ -178,12 +179,14 @@ class Worker:
         for root in self.records.all():
             with self.records.writing:
                 chain = store.lineage.chain(root)
-                rows = [db.execute("SELECT title, pinned FROM sessions WHERE id = ?", (i,)).fetchone() for i in chain]
+                rows = [db.execute("SELECT title, title_source, pinned FROM sessions WHERE id = ?", (i,)).fetchone()
+                        for i in chain]
                 if not rows or rows[-1] is None or not self._active():
                     continue
                 # Compression moves the title to the new session a moment after it made that session.
                 if rows[-1]["title"] or not any(row and row["title"] for row in rows):
-                    self.records.notice(root, rows[-1]["title"] or "", bool(rows[-1]["pinned"]))
+                    self.records.notice(root, rows[-1]["title"] or "", bool(rows[-1]["pinned"]),
+                                        theirs=rows[-1]["title_source"] == "user")
 
     # Reading
 
@@ -224,7 +227,7 @@ class Worker:
 
     def _chat(self, db: sqlite3.Connection, chat_id: str, root: str) -> Chat | None:
         """The chat as it is now, or ``None`` once it is archived, hidden or not a person's. Reads only the database."""
-        row = db.execute("SELECT id, source, title, pinned, parent_session_id, session_key, chat_id,"
+        row = db.execute("SELECT id, source, title, title_source, pinned, parent_session_id, session_key, chat_id,"
                          " chat_type, CASE WHEN end_reason = 'session_reset' THEN ended_at END AS reset_at"
                          f" FROM sessions WHERE id = ? AND {_ELIGIBLE}", (chat_id,)).fetchone()
         if row is None:
@@ -233,7 +236,7 @@ class Worker:
                     parent=row["parent_session_id"] or "",
                     session_key=row["session_key"] or "",
                     group=row["chat_id"] or "?" if row["source"] == "telegram" and row["chat_type"] != "dm" else "",
-                    reset_at=row["reset_at"] or 0.0)
+                    theirs=row["title_source"] == "user", reset_at=row["reset_at"] or 0.0)
 
     def _allowed(self, db: sqlite3.Connection, chat_id: str, root: str) -> Chat | None:
         """The chat as it is now, when the settings allow it: a Telegram group with other members is not the owner's
@@ -376,7 +379,7 @@ class Worker:
         with self.records.writing:  # first of all, because this pass can stop early or fail
             chat = self._chat(db, chat_id, root) or chat
             if chat.title:
-                self.records.notice(root, chat.title, chat.pinned)
+                self.records.notice(root, chat.title, chat.pinned, theirs=chat.theirs)
             before = self._record(served.store, chat)
         reply = self._last_reply(db, served.store, lineage)
         if reply and reply.at == before.reply_at:  # an earlier version can have read the same reply by other rules
@@ -401,7 +404,8 @@ class Worker:
         chat = self._allowed(db, chat_id, root)
         if chat is None:
             return
-        noticed = (self.records.notice(root, chat.title, chat.pinned) if chat.title else self.records.get(root)) or before
+        noticed = (self.records.notice(root, chat.title, chat.pinned, theirs=chat.theirs) if chat.title
+                   else self.records.get(root)) or before
         if reply and record != before and self._last_reply(db, served.store, lineage) != reply:
             return  # a newer reply came meanwhile
         waits = root in asked
@@ -410,27 +414,36 @@ class Worker:
         if reply and judged.status == WAITING and chat.reset_at > reply.at:
             stopped = True  # what the reply waits for reports to the chat that /new opened
         status = (NEEDS_YOU if waits else WAITING if working else STOPPED if stopped else judged.status if reply else "")
-        later = judged.status == DONE and record.marked == LATER
-        auto_wait = (judged.outside or not outside.isdisjoint((*lineage, chat.session_key))
-                     or later and status == DONE)
+        waiting = (judged.outside or record.marked == LATER
+                   or not outside.isdisjoint((*lineage, chat.session_key)))
+        auto_wait = waiting and status == DONE  # beside ✋ it would say that nothing is to be done
+        about = f"{status} {waits} {record.reply_at}"
+        shown = status
+        chosen = noticed.chosen if noticed.chosen_about == about else None
+        if chosen is not None:
+            auto_wait = chosen.startswith(MARKS["wait"])
+            shown = chosen.removeprefix(MARKS["wait"])
         # Only what this pass judged is saved; /mark and the writes below own the other fields.
         stored = self.records.get(root)
         first = {} if stored and not stored.idle else {"written": before.written, "found_wait": before.found_wait}
         record = self.records.change(
             root, known=True, auto_wait=auto_wait, reply_at=record.reply_at, marked=record.marked, answers=record.answers,
-            ask_after=record.ask_after, ask_failures=record.ask_failures, **first)
+            ask_after=record.ask_after, ask_failures=record.ask_failures, chosen=chosen,
+            chosen_about=about if chosen is not None else "", **first)
         # Telegram posts a line in the topic for each rename, so a topic keeps its last status during a turn.
         busy = working and not waits
-        shown = record.written.status if busy and chat.source == "telegram" else status
+        shown = record.written.status if busy and chat.source == "telegram" else shown
         if chat.title:
             chat = self._title(served.store, chat, record, shown)
         marks, _, base = self.records.get(root).parts(chat.title)
         # An old result gets no new pin, but time alone never takes one away.
         recent = self.clock() - record.reply_at < OLD_SECONDS or record.pinned and chat.pinned
-        waiting = auto_wait or later or "⏱" in chat.title
+        waiting = waiting or "⏱" in chat.title
         wants_pin = bool(base) and recent and (status == NEEDS_YOU or status == DONE and not waiting)
+        if chosen and shown != status:  # they gave it another status, so they have seen what the pin was for
+            wants_pin = shown == NEEDS_YOU
         wants_pin = "low" not in marks and (waits or wants_pin)
-        self._pin(served.store, chat, record, wants_pin, f"{status} {waits} {record.reply_at}", noticed.about())
+        self._pin(served.store, chat, record, wants_pin, about, noticed.about())
         if reply and (judged.status or record.ask_failures or "low" in marks):
             # What the reply earns by itself: an open prompt or the next turn does not change that.
             earns = "low" not in marks and (judged.status == NEEDS_YOU or judged.status == DONE and not waiting)
@@ -647,14 +660,14 @@ class Worker:
         if record == Record(manual_wait=True):
             return
         chat_id = served.store.lineage.tip(root)
-        row = db.execute("SELECT source, title, pinned, session_key FROM sessions WHERE id = ?",
+        row = db.execute("SELECT source, title, title_source, pinned, session_key FROM sessions WHERE id = ?",
                          (chat_id,)).fetchone()
         if row is None:
             self.records.drop(root)
             return
         chat = Chat(chat_id, root, row["source"], row["title"] or "", bool(row["pinned"]), "",
-                    row["session_key"] or "")
-        title, record = chat.title, self.records.notice(root, chat.title, chat.pinned)
+                    row["session_key"] or "", theirs=row["title_source"] == "user")
+        title, record = chat.title, self.records.notice(root, chat.title, chat.pinned, theirs=chat.theirs)
         if title and (record.written.title or record.trying.title):
             plain, base = _plain(record, title), record.parts(title)[2]
             if plain != title:
@@ -683,7 +696,10 @@ def _without_status(name: str, title: str) -> str:
 
 
 def _plain(record: Record, title: str) -> str:
-    """The title without what this plugin added."""
+    """The title without what this plugin added, and without a status that the person put in its place: switched on
+    again, that would count as part of the name."""
+    if record.chosen is not None:
+        return compose_title(split_title(title)[0], "", record.parts(title)[2])
     marks, _, base = record.parts(title)
     return compose_title([m for m in marks if m != "wait" or record.manual_wait or record.found_wait], "", base)
 

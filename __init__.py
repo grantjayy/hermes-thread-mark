@@ -53,8 +53,8 @@ def describe(active: set[str]) -> str:
 async def mark_session_title(raw_args: str, session_id: str, records: Optional[Records] = None) -> str:
     """Toggle marks on the Hermes title of *session_id*, through the store ``/title`` writes.
 
-    With *records* (session status was used here), a ⏱️ that status set is not the person's mark: ``wait`` toggles
-    their own, and the emoji stays while either holds.
+    With *records* (session status was used here), taking off a ⏱️ that status set counts as an edit of the emoji by
+    hand: it stays off until the chat has something new.
     """
     from gateway.run import _gateway_runner_ref
 
@@ -96,19 +96,18 @@ def _mark(store: Any, session_id: str, words: list[str], records: Optional[Recor
     # Session status changes the same title and record, so it waits until both are written.
     with records.writing if records is not None else nullcontext():
         current = store.sessions.get_title(session_id) or ""
-        record = records.notice(root, current) if records is not None else None
+        source = store.sessions.get_title_source(session_id) if records is not None else None
+        theirs = source is not None and source.value == "user"
+        record = records.notice(root, current, theirs=theirs) if records is not None else None
         if record and record.idle and not record.manual_wait:
             record = None  # switched off: what the title shows is the person's
         marks, status, base = (record or Record()).parts(current)
         active = set(marks)
-        if record and not record.manual_wait:
-            active.discard("wait")  # session status set this one
         if not words:
             return describe(active) + "\n" + USAGE
         wanted = toggle(active, words)
-        shown = wanted | ({"wait"} if record and record.auto_wait else set())
         try:
-            new_title = sanitize_title(compose_title(shown, status, base)) or ""
+            new_title = sanitize_title(compose_title(wanted, status, base)) or ""
         except ValueError as exc:
             return f"Could not change the chat title: {exc}"
         if new_title != current:
@@ -122,10 +121,11 @@ def _mark(store: Any, session_id: str, words: list[str], records: Optional[Recor
                 return f"Could not change the chat title: {exc}"
             logger.info("hermes-thread-mark: session %s retitled %r -> %r", session_id, current, new_title)
         if records is not None:
-            changed = {"manual_wait": "wait" in wanted} if {"wait", "clear"} & set(words) else {}
-            # Also when only the ⏱️ stays that session status set: from now on it is not the person's.
+            changed: dict = {"manual_wait": "wait" in wanted} if {"wait", "clear"} & set(words) else {}
             if record and not record.idle:
                 changed["written"] = Written(new_title, new_title, status, base)
+                if record.auto_wait and "wait" in active - wanted:
+                    changed |= {"auto_wait": False, "chosen": status, "chosen_about": record.about()}
             if changed:
                 records.change(root, **changed)
         return describe(wanted)

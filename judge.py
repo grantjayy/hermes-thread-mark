@@ -146,7 +146,7 @@ def nothing_new(reply: str, at: float) -> bool:
 
 def needs_jev(marked: str, reply: str) -> bool:
     """A reply that states its own status is only asked about when it may describe an outside wait."""
-    if marked == STOPPED:
+    if marked in (STOPPED, NEEDS_YOU):
         return False
     return marked in ("", WAITING, LATER) or _MAY_WAIT_OUTSIDE.search(reply) is not None
 

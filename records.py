@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .judge import verdict
-from .titles import DONE, NEEDS_YOU, split_title
+from .titles import DONE, MARKS, NEEDS_YOU, STATUSES, split_title
 
 
 class Written(NamedTuple):
@@ -48,6 +48,10 @@ class Record:
     # The session key of the Discord thread that this chat renamed: one chat at a time answers for a thread. What the
     # thread is called, and by whom, only Discord knows.
     thread: str = ""
+    # The ⏱️ and status that the person left in the title when they changed ours by hand, "" for none, and what the
+    # chat was about then, as in ``pin_about``. ``None``: they changed nothing, or something new has come since.
+    chosen: str | None = None
+    chosen_about: str = ""
 
     @property
     def idle(self) -> bool:
@@ -73,6 +77,23 @@ class Record:
         judged = verdict(self.marked, self.answers).status
         prompt = shown == NEEDS_YOU != judged
         return f"{NEEDS_YOU if prompt else judged or shown} {prompt} {self.reply_at}"
+
+    def choice(self, title: str) -> tuple[bool, str, str] | None:
+        """``(with ⏱️, status, base)`` when *title* is the person's edit of the emoji that this plugin showed: they
+        took one off or put a status there. ``None`` when the emoji are as they were."""
+        ours, had = self.written, "wait" in split_title(self.written.title)[0]
+        if not title:
+            return None
+        if not ours.status and self.chosen is None and split_title(title)[2] == ours.base:
+            return None  # only a mark was changed, and the name can start with an emoji of its own
+        marks, status, base = split_title(title, STATUSES)
+        behind, _, words = split_title(base)
+        if behind:  # typed as ✅⏱️
+            marks, base = marks + behind, words
+        wait = "wait" in marks
+        if status == ours.status and self.chosen is None and not (had and not wait and self.auto_wait):
+            return None
+        return wait, status, base
 
     def typed_wait(self, title: str) -> bool | None:
         """Whether the person typed a ⏱️ in front of the title or took it out there, instead of with /mark. ``None``
@@ -139,16 +160,26 @@ class Records:
                     self.change(other, thread="")
             self.change(root, thread=key)
 
-    def notice(self, root: str, title: str, pinned: bool | None = None) -> Record | None:
-        """Note what the person changed by hand since the last write, before anything of ours is written over it."""
+    def notice(self, root: str, title: str, pinned: bool | None = None, *, theirs: bool) -> Record | None:
+        """Note what the person changed by hand since the last write, before anything of ours is written over it.
+        *theirs*: a person gave the title, not Hermes."""
         record = self.get(root)
         if record is None or record.idle:
             return record
         changed: dict[str, object] = {} if record.known else {"known": True}
+        renamed = title != record.written.title and not (title and title == record.trying.title)
+        choice = record.choice(title) if renamed and theirs else None
         typed = record.typed_wait(title)
-        if typed is not None:
+        if choice:
+            wait, status, base = choice
+            changed |= {"chosen": (MARKS["wait"] if wait else "") + status, "chosen_about": record.about(),
+                        # A ⏱️ typed beside an untouched status is a mark of theirs; with another status it is part of it.
+                        "manual_wait": wait and (record.manual_wait or typed is True and status == record.written.status),
+                        "found_wait": record.found_wait and wait,
+                        "written": Written(title, title, status, base)}
+        elif typed is not None:
             changed["manual_wait"] = typed
-        if title != record.written.title and not (title and title == record.trying.title):
+        if renamed and not choice:
             _, status, base = record.parts(title)  # a status that is gone from the title is no longer ours
             changed["written"] = Written(title, title, status, base)
         if not title:
