@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .judge import ask_jev, marked_status, needs_jev, verdict
+from .judge import ask_jev, marked_status, needs_jev, nothing_new, verdict
 from .notify import AUTOMATIONS, PinnedOnly, Sender
 from .records import Record, Records, Written
 from .titles import DONE, NEEDS_YOU, STATUSES, STOPPED, WAITING, compose_title, split_title
@@ -275,8 +275,8 @@ class Worker:
     @staticmethod
     def _last_reply(db: sqlite3.Connection, store: Any, lineage: tuple[str, ...]) -> Reply | None:
         """The newest reply as the person sees it. Hermes's own display rules decide what is shown: not a hidden
-        draft, an undone turn or a compaction summary. A silent wake and the partial text of a stopped turn are
-        no replies either."""
+        draft, an undone turn or a compaction summary. A silent wake, a note that nothing is new and the partial
+        text of a stopped turn are no replies either."""
         from agent.compaction_display import project_compaction_message_for_display
         from gateway.response_filters import is_intentional_silence_response, strip_trailing_silence_marker
         from gateway.session_controls import model_only
@@ -296,7 +296,7 @@ class Worker:
                 if shown is None or shown.get("display_kind") == "hidden" or model_only(shown):
                     continue
                 text = flatten_message_text(shown.get("content")).strip()
-                if text and not is_intentional_silence_response(text):
+                if text and not is_intentional_silence_response(text) and not nothing_new(text, stored.timestamp):
                     return Reply(strip_trailing_silence_marker(text), stored.timestamp)
         return None
 

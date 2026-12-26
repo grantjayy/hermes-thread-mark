@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
-from .judge import marked_status
+from .judge import marked_status, nothing_new
 from .titles import STOPPED, WAITING
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,7 @@ class Answer(NamedTuple):
 
     text: str  # all of it; the notification has only its beginning
     at: float  # when its last part was stored, which is how the worker knows a reply; 0 when nobody could tell
+    quiet: bool = False  # it only says that nothing is new
 
 
 class PinnedOnly:
@@ -64,7 +65,8 @@ class PinnedOnly:
         from gateway.response_filters import strip_trailing_silence_marker
 
         with self._changed:
-            _keep(self._answers, turn_id, Answer(strip_trailing_silence_marker(text).strip(), float(at or 0)))
+            _keep(self._answers, turn_id, Answer(strip_trailing_silence_marker(text).strip(), float(at or 0),
+                                                 nothing_new(text, at or time.time())))
 
     def report(self, root: str, at: float, pin: bool | None) -> None:
         """Whether the reply *at* earns *root* a pin; ``None`` when nobody could tell."""
@@ -116,6 +118,8 @@ class PinnedOnly:
             return sender.pinnable is None
         if prompt:  # an open prompt pins every chat that can have a pin
             return True
+        if answer.quiet:
+            return False
         marked = marked_status(answer.text, answer.at or time.time())
         if marked not in (WAITING, STOPPED):  # whatever the worker finds, it is ✋ or ✅
             return True

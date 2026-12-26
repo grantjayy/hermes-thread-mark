@@ -131,6 +131,15 @@ def marked_status(reply: str, at: float) -> str:
     return DONE if text.startswith(DONE) else ""
 
 
+def nothing_new(reply: str, at: float) -> bool:
+    """Whether the agent closed the reply with a silence marker and states no status in it, as in "The rerun still
+    goes on. [SILENT]". Such a note on a background result changes nothing for the person."""
+    from gateway.response_filters import strip_trailing_silence_marker
+
+    said = strip_trailing_silence_marker(reply)
+    return said != reply and not marked_status(said, at)
+
+
 def needs_jev(marked: str, reply: str) -> bool:
     """A reply that states its own status is only asked about when it may describe an outside wait."""
     if marked == STOPPED:

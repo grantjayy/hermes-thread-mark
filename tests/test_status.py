@@ -2723,6 +2723,21 @@ def test_a_closing_silence_marker_does_not_hide_that_a_reply_waits(chats, phone)
     assert phone.wait() == []
 
 
+@pytest.mark.parametrize("before, status", [("⏳ Running.", "⏳"), ("Approved?", "✋"), ("✅ Sent.", "✅")])
+def test_a_note_that_nothing_is_new_changes_nothing(chats, phone, before, status):
+    phone.reply(before)
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    sent, asked = len(phone.wait()), len(chats.asked)
+    phone.reply("That was the first run. The rerun still goes on.\n\n[SILENT]")
+    assert chats.title() == f"{status} Contract review"
+    assert (chats.pinned(), len(phone.wait()), len(chats.asked)) == (False, sent, asked)
+    phone.reply("The rerun failed.\n\n✋ Shall I repair it?\n\n[SILENT]")
+    assert chats.title() == "✋ Contract review"
+    assert (chats.pinned(), len(phone.wait())) == (True, sent + 1)
+
+
 def test_a_held_reply_that_waits_stays_quiet(chats, phone):
     row = phone.reply("The first round passed.\n**Waiting on**: the build.", held=True)
     chats.pass_()
