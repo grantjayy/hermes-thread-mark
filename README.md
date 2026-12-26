@@ -53,10 +53,10 @@ Session status puts one emoji behind your marks, for example `⏱️✋ Contract
 
 - ✋ needs you: a question, a decision, a step for you or an open approval prompt
 - ⏳ the agent works on your message, or its own work still runs and ends today
-- ✅ finished: an answer or a result, with nothing left for you to do. A wait for another day counts as finished, for example a check next Monday or a reply that can take days
+- ✅ finished: an answer or a result, with nothing left for you to do. A wait for another day counts as finished and shows ⏱️✅, for example a check next Monday or a reply that can take days
 - ⚠️ the turn stopped or failed
 
-⏱️ also appears by itself while the chat waits on a person or company outside, and leaves when that ends. A ⏱️ you set with `/mark wait` stays until you remove it.
+⏱️ also appears by itself while the chat waits on a person or company outside, or when a finished chat waits for another day. It leaves when that ends. A ⏱️ you set with `/mark wait` stays until you remove it.
 
 ✋ chats are pinned until they stop needing you, and ✅ chats until you archive or unpin them or the work goes on, also with a ⏱️. Reading a chat changes neither its emoji nor its pin. A 🐌 chat is never pinned. A pin you set, and a chat you unpin, stay as you left them. Archiving a chat unpins it, also when you pinned it yourself, because Hermes keeps a pinned chat in the list. Discord threads get the same name as the chat, except while the agent works on your message, because every rename leaves a line in the thread. A thread that a person named keeps that name, and so do archived threads. A thread is renamed at most twice in ten minutes, which is Discord's limit, so its name can lag behind the chat. Set `session_status_discord: false` to leave Discord names out.
 

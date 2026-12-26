@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .judge import ask_jev, marked_status, needs_jev, nothing_new, verdict
+from .judge import LATER, ask_jev, marked_status, needs_jev, nothing_new, verdict
 from .notify import AUTOMATIONS, PinnedOnly, Sender
 from .records import Record, Records, Written
 from .titles import DONE, NEEDS_YOU, STATUSES, STOPPED, WAITING, compose_title, split_title
@@ -410,7 +410,8 @@ class Worker:
         if reply and judged.status == WAITING and chat.reset_at > reply.at:
             stopped = True  # what the reply waits for reports to the chat that /new opened
         status = (NEEDS_YOU if waits else WAITING if working else STOPPED if stopped else judged.status if reply else "")
-        auto_wait = judged.outside or not outside.isdisjoint((*lineage, chat.session_key))
+        auto_wait = (judged.outside or not outside.isdisjoint((*lineage, chat.session_key))
+                     or status == DONE and record.marked == LATER)
         # Only what this pass judged is saved; /mark and the writes below own the other fields.
         stored = self.records.get(root)
         first = {} if stored and not stored.idle else {"written": before.written, "found_wait": before.found_wait}
