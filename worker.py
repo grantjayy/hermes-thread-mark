@@ -338,7 +338,7 @@ class Worker:
         """*record* with what the reply says; ``None`` when the chat changed before Jev could be asked. No database
         read stays open while Jev is asked."""
         if reply.at != record.reply_at:
-            record = replace(record, reply_at=reply.at, marked=marked_status(reply.text), answers=None, ask_after=0.0,
+            record = replace(record, reply_at=reply.at, marked=marked_status(reply.text, reply.at), answers=None, ask_after=0.0,
                              ask_failures=0)
             if not needs_jev(record.marked, reply.text):
                 return record
@@ -380,11 +380,11 @@ class Worker:
             before = self._record(served.store, chat)
         reply = self._last_reply(db, served.store, lineage)
         if reply and reply.at == before.reply_at:  # an earlier version can have read the same reply by other rules
-            before = replace(before, marked=marked_status(reply.text))
+            before = replace(before, marked=marked_status(reply.text, reply.at))
         if reply and before.parts(chat.title)[2]:
             record = self._judge(db, served.store, chat, lineage, before, reply)
         elif reply and reply.at != before.reply_at:  # nothing of an untitled chat is sent; Jev is due once it has a title
-            marked = marked_status(reply.text)
+            marked = marked_status(reply.text, reply.at)
             due = self.clock() if needs_jev(marked, reply.text) else 0.0
             record = replace(before, reply_at=reply.at, marked=marked, answers=None, ask_after=due, ask_failures=0)
         else:

@@ -133,7 +133,12 @@ def test_a_chat_moves_through_its_states(chats):
     # A question counts also when the reply ends in a waiting line, or says first that it needs nothing.
     ("I still need your yes or no.\n\n**Waiting on**: the test. Expected: 2 hours.", {**CALM, "asks": 0.9}, "✋"),
     ("I still need your yes or no.\n\n**Waiting on**: the builds. Expected: days.", {**CALM, "asks": 0.9}, "✋"),
-    ("⏳ Nothing needs you.\n\n## Decisions\n\nApproved?", {**CALM, "asks": 0.9}, "✋"),
+    ("⏳ Nothing needs you.\n\n## Decisions\n\nApproved?", CALM, "✋"),
+    ("⏳ Build in progress.\n✋ Can I release it?\n\n**Waiting on**: the check. Expected: 20 minutes.", CALM, "✋"),
+    ("⏳ Running.\n\n**Waiting on**: the build. Expected: 20 minutes.\n**Waiting on**: the vendor. Expected: 3 days.",
+     CALM, "⏳"),
+    ("⏳ Running.\n\n**Waiting on**: the vendor. Expected: 3 days.\n**Waiting on**: the build.", CALM, "⏳"),
+    ("⏳ Sent.\n\n**Waiting on**: the bank. Expected: 3 days.\n**Waiting on**: the vendor. Expected: days.", CALM, "✅"),
     ("⏳ Nothing needs you.\n\n## Decisions\n\nNone open for you.", CALM, "⏳"),
 ])
 def test_status_of_a_reply(chats, reply, answers, status):
@@ -148,16 +153,21 @@ def test_status_of_a_reply(chats, reply, answers, status):
     ("overnight.", "⏳"), ("9:05 AM Central today.", "⏳"), ("by 8 PM Central. I'll test it then.", "⏳"),
     ("hours, possibly tomorrow.", "⏳"), ("about an hour, and days for the vendor.", "⏳"),
     ("hours. Watch `w_1a2b` wakes me Tuesday at 9 AM Central if they do not answer.", "⏳"),
-    ("within a day. I'll check again by 2 PM today either way.", "⏳"),
+    ("January 15 at 6 PM.", "⏳"), ("Friday at 6 PM.", "⏳"), ("2027-01-15, 18:00.", "⏳"), ("Jan. 15, late.", "⏳"),
+    ("9 a.m. today.", "⏳"), ("unclear. Next check in 10 minutes.", "⏳"),
     ("unknown, as nobody has given a time.", "⏳"),
     ("days.", "✅"), ("3 days.", "✅"), ("1–2 business days.", "✅"), ("within a day.", "✅"), ("about 16 hours.", "✅"),
     ("up to 36 hours for the worker turns; the rest has no date yet.", "✅"), ("a 36-hour window.", "✅"),
     ("about 10:15 AM tomorrow.", "✅"), ("Tuesday morning.", "✅"), ("next check by December 23.", "✅"),
+    ("3 days from today.", "✅"), ("24 hours and 15 minutes.", "✅"), ("2 days, 3 hours.", "✅"),
+    ("3 days. I started it today.", "✅"), ("2027-02-18 at 9 AM Central.", "✅"), ("Feb 18 at noon.", "✅"),
+    ("Feb. 18.", "✅"), ("18 February.", "✅"), ("Friday, January 22.", "✅"), ("next Friday.", "✅"), ("Tue.", "✅"),
     ("Monday, during business hours.", "✅"), ("Sunday evening, about 2 days.", "✅"),
     ("days. Watch `w_1a2b` runs until January 4 at 9 AM Central.", "✅"),
 ])
 @pytest.mark.parametrize("opening", ["⏳ Nothing needs you.\n\n", ""])
 def test_only_a_wait_that_ends_today_shows_the_hourglass(chats, opening, expected, status):
+    chats.now = datetime(2027, 1, 15, 12).timestamp()  # a Friday
     chats.reply(f"{opening}Done for now.\n\n**Waiting on**: the results. Expected: {expected}")
     assert chats.title() == f"{status} Contract review"
     assert chats.pinned() is (status == "✅")
@@ -2618,6 +2628,8 @@ def test_every_loaded_copy_of_the_connector_gets_the_gate(phone, monkeypatch):
     ("Contract review", "⏳ Nothing needs you.\n\n**Waiting on**: the trial. Expected: 3 days.", True),
     ("Contract review", "Merged.\n\n**Waiting on**: the build. Expected: minutes.", False),
     ("Contract review", "⚠️ No reply: session storage was busy.", False),
+    ("Contract review", "⏳ Build in progress.\n✋ Can I release it?\n\n**Waiting on**: the check. Expected: 20 minutes.",
+     True),
     ("⏱️ Contract review", "✅ Sent.", True),
     ("⏱️ Contract review", "Approved?", True),
 ])
@@ -2668,6 +2680,14 @@ def test_a_reply_that_is_stored_differently_has_the_same_verdict(chats, phone, a
     assert phone.wait() == ([text] if notifies else [])
 
 
+@pytest.mark.parametrize("asks", [0.0, 1.0])
+def test_a_question_that_only_jev_finds_behind_an_hourglass_notifies(chats, phone, asks):
+    chats.answers = {**CALM, "asks": asks}
+    phone.reply("⏳ Still building. I need your yes or no on the index first.")
+    chats.pass_()
+    assert (chats.pinned(), len(phone.wait())) == (bool(asks), int(asks))
+
+
 def test_a_question_in_the_first_part_of_a_reply_notifies(chats, phone):
     text = "**✋ Call the insurer** before 10 PM.\n\nThe build runs."
     phone.reply(text, stored="The build runs.")
@@ -2688,6 +2708,7 @@ def test_a_turn_without_a_reply_of_its_own_is_not_judged_by_an_earlier_one(chats
 @pytest.mark.parametrize("text, notifies", [
     ("Built. " * 211 + "\n**Waiting on**: CI to finish.\n\n✋ Approve the rollback?", True),
     ("⏳ " + "Built. " * 300, False),
+    ("⚠️ No reply: session storage was busy.", False),
     ("Built.\n**Waiting on**: CI to finish.", False),
 ])
 def test_a_turn_that_ended_during_a_reload_is_judged_by_what_is_certain(chats, phone, text, notifies):

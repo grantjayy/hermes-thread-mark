@@ -116,19 +116,18 @@ class PinnedOnly:
             return sender.pinnable is None
         if prompt:  # an open prompt pins every chat that can have a pin
             return True
-        marked = marked_status(answer.text)
+        marked = marked_status(answer.text, answer.at or time.time())
         if marked not in (WAITING, STOPPED):  # whatever the worker finds, it is ✋ or ✅
             return True
-        known = sender is not None and answer.at
-        if marked == WAITING and (answer.text.startswith(WAITING) or not known):
-            return False  # without ⏳ in front it can still ask something, which the worker finds out
-        if not known:
-            return True
+        if sender is None or not answer.at:
+            return False
         # Hermes shows the answer to a background result only after the turn, so the worker can see it a moment later.
         key = sender.root, answer.at
         with self._changed:
             self._changed.wait_for(lambda: self.closed or key in self._verdicts, self.wait)
-            return self._verdicts.get(key) is not False
+            verdict = self._verdicts.get(key)
+        # It can still ask something, which only the worker finds out. Without its answer the reply's own word counts.
+        return verdict if verdict is not None else marked == WAITING and not answer.text.startswith(WAITING)
 
     def _sender(self, session_id: str, kind: str) -> Sender | None:
         try:

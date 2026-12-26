@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 
 import httpx
 
@@ -28,14 +29,23 @@ _DECISIONS = re.compile(r"^#+\s*\**(Your )?Decisions?( needed)?\b", re.M | re.I)
 _APPROVED = re.compile(r"Approved\?\W*$")
 _HAND_LINE = re.compile(r"^\W*✋", re.M)
 _WAITING_LINE = re.compile(r"\*\*Waiting on")
-_EXPECTED = re.compile(r"^\W*Waiting on\b.*?\bExpected\b\W*(.+)$", re.M)
+_ASKED = re.compile(r"^\W*✋.*\?\W*$|^\W*Approved\?\W*$", re.M)
+# Every "Waiting on: …" line, with what follows "Expected:" when it says so.
+_WAIT = re.compile(r"^\W*Waiting on\W*:(?:.*?\bExpected\b\W*(.+))?", re.M)
+_SENTENCE_END = re.compile(r"(?<=[.!?;])\s")
+_FROM_NOW = re.compile(r"\b(from|after) (now|today|tonight)\b", re.I)
+# "2 days and 3 hours", "24 hours, 15 minutes": the larger unit tells enough.
+_REMAINDER = re.compile(r"(\d[\s-]*(?:days?|hours?|hrs?|h)\b)(?:\s*,)?(?:\s+and)?\s+\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m)\b", re.I)
 _HOURS = re.compile(r"(\d+(?:\.\d+)?)(?:\s*(?:–|-|to|or)\s*\d+(?:\.\d+)?)?[\s-]*(?:hours?|hrs?|h)\b", re.I)
 _SOON = re.compile(
     r"\b(seconds|minutes?|mins?|moments?|soon|today|tonight|overnight|this (morning|afternoon|evening)"
     r"|(by|before|until|in the) morning|(?<!business )(?<!office )hours?)\b", re.I)
+_WEEKDAY = r"(?:mon|tue(?:s)?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?"
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
+          r"|nov(?:ember)?|dec(?:ember)?)\b\.?")
+_DATE = rf"(?:\d{{4}}-\d\d-\d\d|{_MONTH} \d{{1,2}}|\d{{1,2}} {_MONTH})"
 _ANOTHER_DAY = re.compile(
-    r"\b(days?|weeks?|weekend|months?|years?|tomorrow|(mon|tues|wednes|thurs|fri|satur|sun)day"
-    r"|(january|february|march|april|may|june|july|august|september|october|november|december) \d+)\b", re.I)
+    rf"\b(?:days?|weeks?|weekend|months?|years?|tomorrow|holidays|christmas|{_WEEKDAY}|{_DATE})(?!\w)", re.I)
 _MAY_WAIT_OUTSIDE = re.compile(
     r"\b(wait|await|repl(y|ies|ied)|respon[ds]|hear|get back|confirm|sign|review|look(s|ing)? into|ow(e|es|ed)\b|delay"
     r"|pending|until|once|still|not yet|hasn['’]t|haven['’]t|expect|approv|must|ha(s|ve) to|needs? to|before"
@@ -79,27 +89,41 @@ class Verdict:
     outside: bool
 
 
-def _waits_for_another_day(text: str) -> bool:
-    """Whether the time after "Expected:" lies beyond today. With several waits the first one to end decides."""
-    lines = _EXPECTED.findall(text)
-    if not lines:
-        return False
-    hours = [float(number) for number in _HOURS.findall(lines[-1])]
-    words = _HOURS.sub(" ", lines[-1])
+def _ends_today(expected: str, at: float) -> bool | None:
+    """Whether a wait for *expected*, written at *at*, ends today. With several times the first one to end decides.
+    ``None`` when no time can be read."""
+    day = datetime.fromtimestamp(at)
+    text = _REMAINDER.sub(r"\1", _FROM_NOW.sub("", expected))
+    dates = rf"{day:%Y-%m-%d}|{day:%b}[a-z]*\.? {day.day}(?!\d)|\b{day.day} {day:%b}[a-z]*"
+    if not re.search(_DATE, re.sub(dates, "", text, flags=re.I), re.I):
+        dates += rf"|(?<!next )\b{day:%a}[a-z]*day\b"  # today's weekday, unless another date says which one is meant
+    text = re.sub(dates, "today", text, flags=re.I)
+    hours = [float(number) for number in _HOURS.findall(text)]
+    words = _HOURS.sub(" ", text)
     if min(hours, default=_SAME_DAY_HOURS + 1) <= _SAME_DAY_HOURS or _SOON.search(words):
-        return False
-    return bool(hours) or _ANOTHER_DAY.search(words) is not None
+        return True
+    return False if hours or _ANOTHER_DAY.search(words) else None
 
 
-def marked_status(reply: str) -> str:
-    """The status the reply states itself, :data:`LATER`, or ``""``."""
+def _waits_for_another_day(text: str, at: float) -> bool:
+    """Whether the reply waits and nothing that it waits for ends today. What follows the first sentence of a time
+    explains it, as in "3 days. I started it today.", and counts only when that sentence has no time."""
+    waits = _WAIT.findall(text)
+    for expected in waits:
+        first = _ends_today(_SENTENCE_END.split(expected)[0], at)
+        if (_ends_today(expected, at) if first is None else first) is not False:
+            return False
+    return bool(waits)
+
+
+def marked_status(reply: str, at: float) -> str:
+    """The status that the reply, written at *at*, states itself, :data:`LATER`, or ``""``."""
     text = reply.strip()
     if _STOPPED.match(text):
         return STOPPED
-    waiting = LATER if _waits_for_another_day(text) else WAITING
-    # "⏳ Nothing needs you" wins over a ✋ that the reply only talks about.
-    if text.startswith(WAITING):
-        return waiting
+    waiting = LATER if _waits_for_another_day(text, at) else WAITING
+    if text.startswith(WAITING):  # it wins over a ✋ that the reply only talks about, but not over a question
+        return NEEDS_YOU if _ASKED.search(text) else waiting
     if _DECISIONS.search(text) or _APPROVED.search(text) or _HAND_LINE.search(text):
         return NEEDS_YOU
     if _WAITING_LINE.match(text.splitlines()[-1]):
