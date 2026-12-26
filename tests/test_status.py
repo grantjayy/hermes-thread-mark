@@ -1993,6 +1993,21 @@ def test_records_of_another_version_still_load(chats, plugin, monkeypatch):  # n
     assert chats.records.get("mine").manual_wait
 
 
+def test_a_program_that_reads_the_records_blocks_only_the_writes_meanwhile(chats):
+    chats.records._db.execute("PRAGMA busy_timeout = 0")
+    other = sqlite3.connect(chats.tmp_path / "data" / "status.sqlite3", timeout=0, isolation_level=None)
+    other.execute("BEGIN")
+    other.execute("SELECT * FROM records").fetchall()
+    chats.reply("Approved?")
+    chats.pass_()
+    other.execute("COMMIT")
+    other.execute("BEGIN IMMEDIATE")  # any other process can write again
+    other.execute("ROLLBACK")
+    assert chats.title() == "✋ Contract review"
+    assert chats.pinned()
+    other.close()
+
+
 def test_a_third_rename_in_ten_minutes_waits_and_sends_the_newest_title(chats, discord_chat):
     for reply in ("Approved?", "✅ Done.", "Approved?", "⏳ Running."):
         chats.reply(reply, "thread")
