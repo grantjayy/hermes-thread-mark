@@ -140,6 +140,8 @@ def test_a_chat_moves_through_its_states(chats):
     ("⏳ Running.\n\n**Waiting on**: the vendor. Expected: 3 days.\n**Waiting on**: the build.", CALM, "⏳"),
     ("⏳ Sent.\n\n**Waiting on**: the bank. Expected: 3 days.\n**Waiting on**: the vendor. Expected: days.", CALM, "✅"),
     ("⏳ Nothing needs you.\n\n## Decisions\n\nNone open for you.", CALM, "⏳"),
+    ("⏳ Sent.\n\n**Waiting on** the check. Expected: 3 days.", CALM, "✅"),
+    ("⏳ Sent.\n\n- **Waiting on external work:** keep it open.\n\n**Waiting on**: the check. Expected: 3 days.", CALM, "✅"),
 ])
 def test_status_of_a_reply(chats, reply, answers, status):
     chats.answers = answers
@@ -153,15 +155,15 @@ def test_status_of_a_reply(chats, reply, answers, status):
     ("overnight.", "⏳"), ("9:05 AM Central today.", "⏳"), ("by 8 PM Central. I'll test it then.", "⏳"),
     ("hours, possibly tomorrow.", "⏳"), ("about an hour, and days for the vendor.", "⏳"),
     ("hours. Watch `w_1a2b` wakes me Tuesday at 9 AM Central if they do not answer.", "⏳"),
-    ("January 15 at 6 PM.", "⏳"), ("Friday at 6 PM.", "⏳"), ("2027-01-15, 18:00.", "⏳"), ("Jan. 15, late.", "⏳"),
-    ("9 a.m. today.", "⏳"), ("unclear. Next check in 10 minutes.", "⏳"),
+    ("January 15 at 6 PM.", "⏳"), ("Friday at 6 PM.", "⏳"), ("Fri at 6 PM.", "⏳"), ("2027-01-15, 18:00.", "⏳"), ("Jan. 15, late.", "⏳"),
+    ("3 days for the vendor; 20 minutes for CI.", "⏳"), ("9 a.m. today.", "⏳"), ("unclear. Next check in 10 minutes.", "⏳"),
     ("unknown, as nobody has given a time.", "⏳"),
     ("days.", "✅"), ("3 days.", "✅"), ("1–2 business days.", "✅"), ("within a day.", "✅"), ("about 16 hours.", "✅"),
     ("up to 36 hours for the worker turns; the rest has no date yet.", "✅"), ("a 36-hour window.", "✅"),
     ("about 10:15 AM tomorrow.", "✅"), ("Tuesday morning.", "✅"), ("next check by December 23.", "✅"),
     ("3 days from today.", "✅"), ("24 hours and 15 minutes.", "✅"), ("2 days, 3 hours.", "✅"),
     ("3 days. I started it today.", "✅"), ("2027-02-18 at 9 AM Central.", "✅"), ("Feb 18 at noon.", "✅"),
-    ("Feb. 18.", "✅"), ("18 February.", "✅"), ("Friday, January 22.", "✅"), ("next Friday.", "✅"), ("Tue.", "✅"),
+    ("Feb. 18.", "✅"), ("Feb. 18 at noon. Scheduled today.", "✅"), ("next month.", "✅"), ("18 February.", "✅"), ("Friday, January 22.", "✅"), ("next Friday.", "✅"), ("Tue.", "✅"),
     ("Monday, during business hours.", "✅"), ("Sunday evening, about 2 days.", "✅"),
     ("days. Watch `w_1a2b` runs until January 4 at 9 AM Central.", "✅"),
 ])
