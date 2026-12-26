@@ -120,16 +120,15 @@ class Records:
 
     def change(self, root: str, **values: object) -> Record:
         """Change only the named fields, so /mark, the worker and a Discord rename never undo each other's."""
-        with self._lock:
+        # Leaving the connection's block commits. It rolls back when that fails too, as it does while another program
+        # reads the file: a transaction left open would fail every later write and lock out every other process.
+        with self._lock, self._db:
             self._db.execute("BEGIN IMMEDIATE")
-            try:
-                before = self.get(root)
-                record = replace(before or Record(), **values)
-                if record != before:
-                    self._db.execute("INSERT OR REPLACE INTO records VALUES (?, ?)",
-                                     (root, json.dumps(asdict(record), ensure_ascii=False)))
-            finally:
-                self._db.execute("COMMIT")
+            before = self.get(root)
+            record = replace(before or Record(), **values)
+            if record != before:
+                self._db.execute("INSERT OR REPLACE INTO records VALUES (?, ?)",
+                                 (root, json.dumps(asdict(record), ensure_ascii=False)))
         return record
 
     def take_thread(self, root: str, key: str) -> None:
