@@ -15,7 +15,7 @@ URL = "https://api.typesafe.ai/v1/systemone"
 MODEL = "jev-1.16.0"
 TIMEOUT_SECONDS = 5.0
 ASKS_MIN, OUTSIDE_MIN = 0.8, 0.95
-# What a reply says when it only waits for another day. That chat is finished for now, so it shows ✅.
+# What a reply says when it only waits for another day. That chat is finished for now, so it shows ⏱️✅.
 LATER = "later"
 # A longer wait does not end today.
 _SAME_DAY_HOURS = 12
