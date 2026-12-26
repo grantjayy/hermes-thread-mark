@@ -253,6 +253,104 @@ def test_a_chat_that_the_earlier_version_showed_without_its_wait_gets_it(chats):
 
 
 
+@pytest.mark.parametrize("reply, shown, edit, pinned", [
+    ("Approved?", "✋ Contract review", "Contract review", True),
+    ("Approved?", "✋ Contract review", "⏱️✅ Contract review", False),
+    ("Approved?", "✋ Contract review", "✅ Contract review", False),
+    ("✅ Sent.", "✅ Contract review", "Bid", True),
+    ("✅ Sent.", "✅ Contract review", "✋ Contract review", True),
+    ("⏳ Running.", "⏳ Contract review", "Contract review", False),
+    (DAYS, "⏱️✅ Contract review", "✅ Contract review", False),
+    (DAYS, "⏱️✅ Contract review", "Contract review", False),
+    (DAYS, "⏱️✅ Contract review", "✋ Contract review", True),
+])
+def test_an_emoji_the_person_takes_off_or_replaces_stays_so_until_something_new_comes(chats, reply, shown, edit, pinned):
+    words = "Bid" if "Bid" in edit else "Contract review"
+    chats.reply(reply)
+    assert chats.title() == shown
+    chats.store.sessions.set_title("chat", edit)
+    for _ in range(3):
+        chats.now += 86400
+        assert (chats.title(), chats.pinned()) == (edit, pinned)
+    chats.open = {"chat": ["approval"]}
+    assert (chats.title(), chats.pinned()) == (f"✋ {words}", True)
+    chats.open = {}
+    chats.turn("started")
+    assert chats.title() == f"⏳ {words}"
+    chats.reply(DAYS)
+    chats.turn("terminal", "completed")
+    assert chats.title() == f"⏱️✅ {words}"
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == words
+
+
+@pytest.mark.parametrize("sweep", [True, False])
+@pytest.mark.parametrize("word", ["wait", "clear"])
+@pytest.mark.parametrize("reply, edit, shown", [
+    (DAYS, "✅⏱️ Bid", "⏱️✅ Bid"), ("✅ Sent.", "✅⏱️ Bid", "⏱️✅ Bid"), ("Approved?", "✅⏱️ Bid", "⏱️✅ Bid"),
+    ("Approved?", "⏱️⚠️ Bid", "⏱️⚠️ Bid")])
+def test_a_wait_typed_before_or_behind_the_status_can_be_taken_off(chats, mark, reply, edit, shown, word, sweep):
+    chats.reply(reply)
+    chats.pass_()
+    chats.store.sessions.set_title("chat", edit)
+    if sweep:
+        assert chats.title() == shown
+    assert mark(word) == "No marks on this chat."
+    assert chats.title() == shown.removeprefix("⏱️")
+    chats.reply("Approved?")
+    assert chats.title() == "✋ Bid"
+
+
+@pytest.mark.parametrize("edit", ["✋🐌 Bid", "🐌✋ Bid"])
+def test_a_low_mark_typed_behind_the_status_stays(chats, phone, mark, edit):
+    mark("low")
+    chats.reply("✅ Sent.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", edit)
+    assert (chats.title(), chats.pinned()) == ("🐌✋ Bid", False)
+    phone.reply("Approved?")
+    assert (chats.title(), chats.pinned(), len(phone.wait())) == ("🐌✋ Bid", False, 0)
+
+
+def test_new_words_behind_a_changed_emoji_keep_it(chats):
+    chats.reply("Approved?")
+    chats.pass_()
+    for title in ("⏱️✅ Contract review", "⏱️✅ Bid", "Bid", "Lease"):
+        chats.store.sessions.set_title("chat", title)
+        chats.pass_()
+        assert chats.title() == title
+    chats.reply("Which one?\n\nApproved?")
+    assert chats.title() == "✋ Lease"
+
+
+def test_emoji_that_the_earlier_version_stacked_go_with_one_edit(chats):
+    chats.reply("Approved?")
+    chats.pass_()
+    title = "⏱️✋✅ Contract review"
+    chats.store.sessions.set_title("chat", title)
+    written = chats.records.get("chat").written._replace(title=title, wanted=title, base="✅ Contract review")
+    chats.records.change("chat", written=written, manual_wait=True)
+    chats.store.sessions.set_title("chat", "⏱️✅ Contract review")
+    assert chats.title() == "⏱️✅ Contract review"
+    chats.reply("Approved?")
+    assert chats.title() == "⏱️✋ Contract review"
+
+
+@pytest.mark.parametrize("wait", ["watch", "reply"])
+def test_only_a_finished_chat_shows_that_it_waits(chats, wait):
+    chats.answers = {**CALM, "outside": 0.99}
+    if wait == "watch":
+        _watch(chats, "sms")
+    chats.reply("✅ Sent. Sam must still sign.")
+    assert chats.title() == "⏱️✅ Contract review"
+    chats.turn("started")
+    assert chats.title() == "⏳ Contract review"
+    chats.reply("Sam has not signed. Approved?")
+    chats.turn("terminal", "completed")
+    assert chats.title() == "✋ Contract review"
+
+
+
 def test_a_finished_chat_is_pinned_until_the_person_unpins_it_or_goes_on(chats):
     chats.reply("The show rate is 41%.")
     assert chats.title() == "✅ Contract review"
@@ -421,7 +519,7 @@ def test_a_branch_made_before_its_parent_changed(chats, title, after, off):
     assert chats.store.sessions.get_title("branch") == off
 
 
-def test_a_status_that_could_not_be_written_is_not_ours_later(chats):
+def test_a_status_typed_where_ours_could_not_be_written_is_the_status(chats):
     words = "X" * 98
     chats.store.sessions.set_title("chat", words)
     chats.add("other", f"✅ {words}")
@@ -431,7 +529,7 @@ def test_a_status_that_could_not_be_written_is_not_ours_later(chats):
     chats.store.sessions.set_title("other", "Other")
     chats.store.sessions.set_title("chat", f"✅ {words}")
     chats.off()
-    assert chats.store.sessions.get_title("chat") == f"✅ {words}"
+    assert chats.store.sessions.get_title("chat") == words
 
 
 def test_a_title_of_only_marks_is_not_pinned_when_done(chats, mark):
@@ -615,7 +713,7 @@ def test_an_unpinned_prompt_from_before_the_upgrade_holds_without_a_reply(chats)
 
 
 @pytest.mark.parametrize("marked", [True, False])
-def test_a_status_typed_after_the_title_was_cleared_is_theirs(chats, mark, marked):
+def test_a_status_typed_after_the_title_was_cleared_is_the_status(chats, mark, marked):
     chats.reply("✅ Sent.")
     chats.pass_()
     chats.store.sessions.set_title("chat", None)
@@ -627,7 +725,7 @@ def test_a_status_typed_after_the_title_was_cleared_is_theirs(chats, mark, marke
     chats.reply("Approved?")
     chats.pass_()
     chats.off()
-    assert chats.store.sessions.get_title("chat").replace(" ", "") == ("🔺" if marked else "") + "✅Mylist"
+    assert chats.store.sessions.get_title("chat").replace(" ", "") == ("🔺" if marked else "") + "Mylist"
 
 
 def test_a_title_that_compression_has_not_moved_yet_is_not_cleared(chats):
@@ -893,7 +991,7 @@ def test_an_unpin_is_noted_also_when_the_pass_stops_for_a_newer_reply(chats, mar
 
 
 @pytest.mark.parametrize("between", ["Quarterly review", "X" * 100])
-def test_a_status_the_person_types_after_ours_is_gone_is_theirs(chats, between):
+def test_a_status_the_person_types_after_ours_is_gone_stands_until_something_new_comes(chats, between):
     chats.reply("✅ Sent.")
     chats.pass_()
     if len(between) < 100:
@@ -907,10 +1005,11 @@ def test_a_status_the_person_types_after_ours_is_gone_is_theirs(chats, between):
     chats.pass_()
     chats.answers = CALM
     chats.store.sessions.set_title("chat", "✅ My list")
+    assert chats.title() == "✅ My list"
     chats.reply("Approved?")
-    chats.pass_()
+    assert chats.title() == "✋ My list"
     chats.off()
-    assert chats.store.sessions.get_title("chat") == "✅ My list"
+    assert chats.store.sessions.get_title("chat") == "My list"
 
 
 def test_a_typed_wait_can_be_taken_out_after_the_words_changed(chats):
@@ -921,9 +1020,11 @@ def test_a_typed_wait_can_be_taken_out_after_the_words_changed(chats):
         chats.pass_()
         assert chats.title() == title
     chats.store.sessions.set_title("chat", "Bid")
-    assert chats.title() == "✅ Bid"
+    assert chats.title() == "Bid"
     chats.pass_()
     assert chats.pinned()
+    chats.reply("✅ Sent again.")
+    assert chats.title() == "✅ Bid"
     chats.off()
     assert chats.store.sessions.get_title("chat") == "Bid"
 
@@ -963,7 +1064,7 @@ def test_a_name_given_to_a_branch_stays(chats, name):
     assert chats.store.sessions.get_title("branch") == name
 
 
-def test_a_write_that_hermes_refused_is_not_ours_later(chats, monkeypatch):
+def test_a_write_that_hermes_refused_leaves_a_title_that_the_person_can_edit(chats, monkeypatch):
     chats.reply("✅ Sent.")
     holder = chats.store.sessions._store.holder()
     write = type(holder)._execute_write
@@ -975,10 +1076,11 @@ def test_a_write_that_hermes_refused_is_not_ours_later(chats, monkeypatch):
     chats.pass_()
     monkeypatch.setattr(type(holder), "_execute_write", write)
     chats.store.sessions.set_title("chat", "✅ Contract review")
+    assert chats.title() == "✅ Contract review"
     chats.reply("Approved?")
-    chats.pass_()
+    assert chats.title() == "✋ Contract review"
     chats.off()
-    assert chats.store.sessions.get_title("chat") == "✅ Contract review"
+    assert chats.store.sessions.get_title("chat") == "Contract review"
 
 
 @pytest.mark.parametrize("between", [True, False])
@@ -1214,11 +1316,12 @@ def _sibling(chats, name, started_at):
 
 def _compress(chats, old="chat", new="tip"):
     title, pinned = chats.store.sessions.get_title(old), chats.pinned(old)
+    source = chats.store.sessions.get_title_source(old)  # Hermes keeps who gave the title
     chats.now += 1
     chats.sql("UPDATE sessions SET end_reason = 'compression', ended_at = ?, title = NULL WHERE id = ?", chats.now, old)
     chats.add(new, None)
-    chats.sql("UPDATE sessions SET parent_session_id = ?, started_at = ?, title = ?, pinned = ? WHERE id = ?",
-              old, chats.now, title, pinned, new)
+    chats.sql("UPDATE sessions SET parent_session_id = ?, started_at = ?, title = ?, title_source = ?, pinned = ?"
+              " WHERE id = ?", old, chats.now, title, source and source.value, pinned, new)
     chats.sql("UPDATE sessions SET (source, session_key, chat_id) = (SELECT source, session_key, chat_id FROM sessions"
               " WHERE id = ?) WHERE id = ?", old, new)
     assert chats.store.lineage.chain(old) == (old, new)
@@ -1329,11 +1432,13 @@ def test_outside_waits_set_and_clear_themselves(chats):
     _watch(chats, "clock")
     assert chats.title() == "✅ Contract review"
     chats.answers = {**CALM, "outside": 0.95}
+    chats.reply("✅ Sent. The vendor has not answered.")
+    assert chats.title() == "⏱️✅ Contract review"
     chats.reply("⏳ Nothing needs you.\n\n**Waiting on**: the vendor's reply.")
-    assert chats.title() == "⏱️⏳ Contract review"
-    chats.answers = {**CALM, "outside": 0.94}
-    chats.reply("⏳ Nothing needs you.\n\n**Waiting on**: the review.")
     assert chats.title() == "⏳ Contract review"
+    chats.answers = {**CALM, "outside": 0.94}
+    chats.reply("✅ Sent. The vendor has answered.")
+    assert chats.title() == "✅ Contract review"
 
 
 def test_a_reply_with_a_clear_status_and_no_wait_is_not_sent_to_jev(chats):
@@ -1354,9 +1459,7 @@ def test_jev_down_shows_no_status_and_asks_again_later(chats):
 
 
 @pytest.mark.parametrize("reply", [
-    "⏳ Their support team is looking into the delay.", "⏳ The vendor still owes us a quote.",
-    "✅ Sent. They have not answered yet.", "✅ Sent. The customer must approve the quote before we can proceed.",
-    "✋ The landlord has to approve the lease first. Can you call him?"])
+    "✅ Sent. They have not answered yet.", "✅ Sent. The customer must approve the quote before we can proceed."])
 def test_a_marked_reply_that_may_wait_outside_is_asked_about(chats, reply):
     chats.answers = {**CALM, "outside": 0.99}
     chats.reply(reply)
@@ -1372,15 +1475,18 @@ def test_mark_and_status_share_a_title(chats, plugin, monkeypatch):  # noqa: F81
         return asyncio.run(plugin.module.mark_session_title(args, "chat", chats.records))
 
     _watch(chats, "sms")
-    chats.reply("Approved?")
-    assert chats.title() == "⏱️✋ Contract review"
-    assert mark("").startswith("No marks on this chat.")
+    chats.reply("✅ Sent.")
+    assert chats.title() == "⏱️✅ Contract review"
+    assert mark("").startswith("Marks: ⏱️ wait")
+    assert mark("wait") == "No marks on this chat."
+    chats.pass_()
+    assert chats.title() == "✅ Contract review"
     assert mark("top wait") == "Marks: 🔺 top, ⏱️ wait"
-    assert chats.title() == "🔺⏱️✋ Contract review"
+    assert chats.title() == "🔺⏱️✅ Contract review"
     _watch(chats, "sms", "finished")
-    assert chats.title() == "🔺⏱️✋ Contract review"  # their own mark outlives the watch
+    assert chats.title() == "🔺⏱️✅ Contract review"  # their own mark outlives the watch
     assert mark("clear") == "No marks on this chat."
-    assert chats.title() == "✋ Contract review"
+    assert chats.title() == "✅ Contract review"
 
 
 def test_a_rename_keeps_its_words_and_its_provenance(chats):
@@ -1394,7 +1500,9 @@ def test_a_rename_keeps_its_words_and_its_provenance(chats):
     assert chats.store.sessions.set_auto_title("auto", "Lease renewal terms", source=TitleSource.LLM)
     assert chats.title("auto") == "✅ Lease renewal terms"
     chats.store.sessions.set_title("auto", "⚠️ My lease")
-    assert chats.title("auto") == "✅⚠️ My lease"
+    assert chats.title("auto") == "⚠️ My lease"
+    chats.reply("✅ Done again.", "auto")
+    assert chats.title("auto") == "✅ My lease"
 
 
 def test_a_name_another_chat_holds_and_a_name_at_the_limit(chats):
@@ -1428,7 +1536,7 @@ def test_an_untitled_chat_with_only_our_stopwatch_becomes_untitled_again(chats, 
 
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
     chats.add("new", None)
-    chats.reply("Sent.", "new")
+    chats.reply("✅ Sent.", "new")
     _watch(chats, "sms", session_id="new")
     asyncio.run(plugin.module.mark_session_title("top", "new", chats.records))
     assert chats.title("new") == "🔺⏱️"
@@ -1476,12 +1584,12 @@ def test_switching_off_takes_back_only_what_it_added(chats):
     chats.add("mine", "⏱️ Lease")
     chats.records.change("mine", manual_wait=True)
     _watch(chats, "sms")
-    chats.reply("Approved?")
+    chats.reply("✅ Sent.")
     chats.reply("✅ Done.", "mine")
     chats.add("found", "⏱️ Prenup")
     chats.answers = {**CALM, "outside": 0.99}
     chats.reply("✅ Sent, waiting for the lawyer.", "found")
-    assert chats.title() == "🔺⏱️✋ Contract review"
+    assert chats.title() == "🔺⏱️✅ Contract review"
     assert chats.store.sessions.get_title("found") == "⏱️✅ Prenup"
     chats.off()
     assert chats.store.sessions.get_title("chat") == "🔺 Contract review"
@@ -1945,16 +2053,19 @@ def test_a_thread_nobody_renamed_takes_the_title(chats, discord_chat):
     assert discord_chat.thread.name == "✋ Weekly report"
 
 
-def test_a_wait_that_only_the_watch_still_holds_goes_when_switched_off(chats, plugin, monkeypatch):  # noqa: F811
+def test_a_wait_that_only_the_watch_still_holds_can_be_taken_off(chats, plugin, monkeypatch):  # noqa: F811
     import gateway.run as gateway_run
 
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
+    chats.reply("✅ Sent.")
     chats.pass_()
     asyncio.run(plugin.module.mark_session_title("wait", "chat", chats.records))
     _watch(chats, "sms")
-    assert chats.title() == "⏱️ Contract review"
-    asyncio.run(plugin.module.mark_session_title("wait", "chat", chats.records))  # theirs goes, the watch goes on
-    assert chats.title() == "⏱️ Contract review"
+    assert chats.title() == "⏱️✅ Contract review"
+    asyncio.run(plugin.module.mark_session_title("wait", "chat", chats.records))  # the watch goes on
+    assert chats.title() == "✅ Contract review"
+    chats.reply("✅ Sent again.")
+    assert chats.title() == "⏱️✅ Contract review"
     chats.off()
     assert chats.store.sessions.get_title("chat") == "Contract review"
 
@@ -1968,9 +2079,9 @@ def test_marks_while_discord_still_has_to_be_cleaned(chats, plugin, discord_chat
 
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: SimpleNamespace(persistence=chats.store))
     _watch(chats, "sms", session_id="thread")
-    chats.reply("Approved?", "thread")
+    chats.reply("✅ Sent.", "thread")
     discord_chat.settle()
-    assert discord_chat.thread.name == "⏱️✋ Weekly report"
+    assert discord_chat.thread.name == "⏱️✅ Weekly report"
     discord_chat.thread.trouble, discord_chat.thread.readable = trouble, trouble != "unreadable"
     discord_chat.settle(chats.off)
     _watch(chats, "sms", "finished", session_id="thread")
@@ -2478,6 +2589,10 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
     def split():
         return (chats.records.get("chat") or chats.worker_module.Record()).parts((chats.store.sessions.get_title(tip) or ""))
 
+    def split_front(tip):
+        title = chats.store.sessions.get_title(tip) or ""
+        return title.removesuffix(words) if words else title
+
     for _ in range(60):
         event = pick.choice(["reply", "pass", "pass", *(e for kind in kinds for e in kind)])
         if event == "reply":
@@ -2491,11 +2606,11 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             chats.open = {} if chats.open else {"chat": ["approval"]}
         elif event == "rename":
             count += 1
-            # While ✅ is ours, a name with a ✅ in front is an edit of the words behind it.
-            ours = "✅" in (chats.records.get("chat") or chats.worker_module.Record()).written.title
-            words, marks = pick.choice([f"Lease {count}", f"Lease {count}" if ours else f"✅ Lease {count}",
-                                        f"Lease {count} ".ljust(100, "x")]), set()
+            # A ✅ in front is a status and not part of the name, except in a title from before the first pass.
+            seen = not (chats.records.get("chat") or chats.worker_module.Record()).idle
+            words, marks = pick.choice([f"Lease {count}", f"✅ Lease {count}", f"Lease {count} ".ljust(100, "x")]), set()
             chats.store.sessions.set_title(tip, words)
+            words = words.removeprefix("✅ ") if seen else words
             chats.records.change("chat", manual_wait=False, found_wait=False)
         elif event == "edit":  # the words behind the emoji, as the apps' rename box offers them
             title = (chats.store.sessions.get_title(tip) or "")
@@ -2505,9 +2620,13 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
                 words = f"Edited {count}"
         elif event == "mark":
             mark = pick.choice(["top", "low", "wait", "clear"])
+            shown = "⏱" in split_front(tip)
             answer = asyncio.run(plugin.module.mark_session_title(mark, tip, chats.records))
             if not answer.startswith("Could not"):  # no room for it in the title
-                marks = set() if mark == "clear" else marks ^ {mark}
+                if mark == "wait":  # also takes off one that is not theirs
+                    marks = marks - {mark} if shown else marks | {mark}
+                else:
+                    marks = set() if mark == "clear" else marks ^ {mark}
         elif event == "pin":
             now = chats.pinned(tip)
             chats.store.sessions.set_pinned(tip, not now)
@@ -2566,6 +2685,8 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             assert sum(front.count(s) for s in ("✋", "⏳", "✅", "⚠️")) <= 1, title
             if len(words) in (0, 100):
                 pass  # no room to show what the pin is for
+            elif chats.records.get("chat").chosen is not None:
+                pass  # the title shows what the person left there
             elif "🐌" in front or not ("✋" in front or "✅" in front and "⏱️" not in front):
                 assert chats.pinned(tip) == theirs, title
             else:
