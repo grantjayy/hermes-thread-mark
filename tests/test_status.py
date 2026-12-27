@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import sqlite3
 import threading
 import time
@@ -20,6 +21,10 @@ from test_mark import _session_store, plugin  # noqa: F401 -- fixture
 
 NOW = 1_800_000_000.0
 CALM = {"asks": 0.0, "outside": 0.0}
+ANSWER = "⏳ Nothing needs you.\n\nYes, it also fits large audits.\n\n**Waiting on**: the replay. Expected: an hour."
+
+LATER_ANSWERS = ("✅ Yes, it is on.\n\n**Waiting on**: the check. Expected: Monday in 3 days.",
+                 "No, Sam has not replied.", "✅ On since noon.")
 
 
 class Chats:
@@ -38,9 +43,13 @@ class Chats:
             clock=lambda: self.now)
         self.reader = self.worker._read_only(self.home / "state.db")
         self.on, self.open, self.during_jev = True, {}, None
+        self.messages = []  # what was sent together with a reply, to find out whether that reply answers it
         self.groups = {"-100"}
 
-    def _ask(self, text, key):
+    def _ask(self, text, key, message=""):
+        if message:
+            self.messages.append(message)
+            return {"wants_answer": float("?" in message), "answers": float(text in (ANSWER, *LATER_ANSWERS))}
         self.asked.append(text)
         if self.during_jev:
             self.during_jev()
@@ -51,6 +60,10 @@ class Chats:
     def sql(self, query, *values):
         with sqlite3.connect(self.home / "state.db") as db:
             return db.execute(query, values).lastrowid
+
+    def sql_one(self, query):
+        with sqlite3.connect(self.home / "state.db") as db:
+            return db.execute(query).fetchone()[0]
 
     def add(self, session_id, title, source="local"):
         _session_store(self.tmp_path, session_id, title, source=source).close()
@@ -70,6 +83,25 @@ class Chats:
                  " lineage_json, payload_json, payload_digest, intent, status, outcome, owner_epoch, generation,"
                  " transcript_mark) VALUES (?, ?, ?, ?, '[]', '{}', '', 'queue', ?, ?, 1, 1, ?)",
                  name, name, principal, session_id, status, outcome, mark)
+
+    def says(self, text, *replies, session_id="chat", root="chat", **payload):
+        """A whole turn: a message to the chat, from the person unless the *payload* says otherwise, and the replies."""
+        mark = self.reader.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+        self.turn("started", mark=mark, session_id=root)
+        self.sql("UPDATE session_admissions SET payload_json = ?, generation = 1 + (SELECT MAX(generation) FROM"
+                 " session_admissions) WHERE status = 'started' AND target_session_id = ?",
+                 json.dumps({"text": text, **payload}), root)
+        self.now += 1
+        request = self.sql_one("SELECT request_id FROM session_admissions ORDER BY seq DESC LIMIT 1")
+        self.sql("INSERT INTO messages (session_id, role, content, timestamp, display_metadata) VALUES"
+                 " (?, 'user', ?, ?, ?)", session_id, text, self.now, json.dumps({"submission_id": request}))
+        for reply in replies:
+            self.reply(reply, session_id)
+        self.turn_ends(root)
+
+    def turn_ends(self, root="chat"):
+        self.sql("UPDATE session_admissions SET status = 'terminal', outcome = 'completed'"
+                 " WHERE status != 'terminal' AND target_session_id = ?", root)
 
     def served(self, runner=None):
         live = {owner: SimpleNamespace(controls=SimpleNamespace(waiting_kinds=lambda kinds=kinds: kinds),
@@ -365,6 +397,260 @@ def test_a_finished_chat_is_pinned_until_the_person_unpins_it_or_goes_on(chats):
     chats.turn("started")
     chats.pass_()
     assert not chats.pinned()
+
+
+def test_an_answer_behind_an_hourglass_is_pinned_while_the_work_goes_on(chats):
+    chats.says("Can it do more?", ANSWER)
+    assert (chats.title(), chats.pinned()) == ("⏳ Contract review", True)
+    chats.says("The server is back after the restart.", "⏳ Nothing needs you.\n\nThe replay runs again.", finite=True)
+    assert (chats.title(), chats.pinned()) == ("⏳ Contract review", True)
+    chats.reply("⏳ Nothing needs you.\n\nThe second half runs.")  # a background result
+    assert (chats.title(), chats.pinned()) == ("⏳ Contract review", True)
+    chats.reply("✅ Finished.\n\n**Waiting on**: the check. Expected: Monday in 3 days.")
+    assert (chats.title(), chats.pinned()) == ("⏱️✅ Contract review", True)
+    assert chats.messages == ["Can it do more?"]  # once answered it is not looked at again
+    chats.off()
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("message, pinned", [("Is it on?", True), ("Y", False)])
+@pytest.mark.parametrize("wait, reply", [("reply", LATER_ANSWERS[0]), ("jev", LATER_ANSWERS[1]),
+                                         ("watch", LATER_ANSWERS[2]), ("mark", LATER_ANSWERS[2])])
+def test_a_finished_chat_that_waits_is_pinned_only_for_an_answer(chats, phone, mark, wait, reply, message, pinned):
+    chats.pass_()
+    if wait == "jev":
+        chats.answers = {**CALM, "outside": 0.99}
+    elif wait == "watch":
+        _watch(chats, "sms")
+    elif wait == "mark":
+        mark("wait")
+    chats.says(message)
+    phone.reply(reply)
+    assert (chats.title(), chats.pinned()) == ("⏱️✅ Contract review", pinned)
+    assert phone.wait() == ([reply] if pinned else [])
+    phone.reply("✅ Still the same.\n\n**Waiting on**: the check. Expected: Monday in 3 days.")
+    assert (chats.title(), chats.pinned()) == ("⏱️✅ Contract review", pinned)
+    assert phone.wait() == ([reply] if pinned else [])
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+
+
+@pytest.mark.parametrize("seen", ["unpin", "unpin during jev", "write", "archive", "another emoji", "undo"])
+def test_a_seen_answer_is_not_pinned_again(chats, seen):
+    chats.says("Can it do more?", ANSWER)
+    chats.pass_()
+    assert chats.pinned()
+    if seen == "unpin":
+        chats.store.sessions.set_pinned("chat", False)
+        chats.pass_()
+    elif seen == "unpin during jev":
+        chats.during_jev = lambda: chats.store.sessions.set_pinned("chat", False)
+    elif seen == "write":
+        chats.says("Thanks, go on.", "⏳ Nothing needs you.\n\nGoing on.")
+    elif seen == "archive":
+        chats.store.sessions.set_archived("chat", True)
+        chats.pass_()
+        chats.store.sessions.set_archived("chat", False)
+    elif seen == "another emoji":
+        chats.store.sessions.set_title("chat", "✅ Contract review")
+        chats.pass_()
+    else:
+        chats.sql("UPDATE messages SET active = 0 WHERE content = ?", ANSWER)
+    chats.pass_()
+    if seen != "unpin during jev":
+        assert not chats.pinned()
+    chats.reply("⏳ Nothing needs you.\n\nThe second half runs.")
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+    chats.says("And how long?", ANSWER)
+    chats.during_jev = None
+    chats.pass_()
+    assert chats.pinned()
+
+
+@pytest.mark.parametrize("message, reply", [
+    ("Y", ANSWER),
+    ("Can it do more?", "⏳ Nothing needs you.\n\nI am looking into it."),
+])
+def test_a_waiting_reply_that_answers_nothing_is_not_pinned(chats, message, reply):
+    chats.says(message, reply)
+    chats.pass_()
+    assert not chats.pinned()
+
+
+def test_an_answer_that_comes_with_a_background_result_is_pinned(chats):
+    chats.says("Can it do more?", "⏳ Nothing needs you.\n\nI am looking into it.")
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply(ANSWER)
+    chats.pass_()
+    assert chats.pinned()
+
+
+@pytest.mark.parametrize("first", ["⏳ Nothing needs you.\n\nI am looking into it.", "I started both. No results yet."])
+def test_other_work_that_finishes_first_does_not_use_up_the_question(chats, phone, first):
+    chats.says("Can it do more?", first)
+    chats.pass_()
+    chats.reply("✅ That build passed.")
+    chats.pass_()
+    phone.reply(ANSWER)
+    chats.pass_()
+    assert (chats.pinned(), phone.wait()) == (True, [ANSWER])
+
+
+@pytest.mark.parametrize("gone", [
+    "active = 0", "display_kind = 'hidden'", "display_kind = 'hidden', compacted = 1",
+    "content = '[Message withheld]', display_metadata = json_set(display_metadata, '$.withheld_prompt', content)"])
+def test_a_message_that_the_chat_does_not_show_or_a_policy_withheld_is_not_sent(chats, gone):
+    chats.says("Can it do more?")
+    chats.sql(f"UPDATE messages SET {gone} WHERE role = 'user'")
+    for summary in (0, 1):  # others can quote it, as the summary of a compaction does
+        chats.sql("INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary) VALUES"
+                  " ('chat', 'user', 'They asked: Can it do more?', ?, ?)", chats.now, summary)
+    chats.reply(ANSWER)
+    chats.pass_()
+    assert (chats.pinned(), chats.asked, chats.messages) == (False, [ANSWER], [])
+
+
+@pytest.mark.parametrize("change", ["off", "archive", "clear", "undo", "undo the question"])
+def test_the_message_is_not_sent_when_the_chat_changed_during_the_first_request(chats, change):
+    chats.says("Can it do more?", ANSWER)
+
+    def during():
+        if change == "off":
+            chats.on = False
+        elif change == "archive":
+            chats.store.sessions.set_archived("chat", True)
+        elif change == "clear":
+            chats.store.sessions.set_title("chat", None)
+        else:
+            chats.sql("UPDATE messages SET active = 0 WHERE role = ?", "assistant" if change == "undo" else "user")
+
+    chats.during_jev = during
+    chats.pass_()
+    assert (len(chats.asked), chats.messages) == (1, [])
+
+
+@pytest.mark.parametrize("change", ["off", "archive"])
+@pytest.mark.parametrize("look", [1, 2])
+def test_nothing_is_sent_when_the_chat_changes_while_the_message_is_looked_up(chats, monkeypatch, change, look):
+    chats.says("Can it do more?", ANSWER)
+    find, looks = chats.worker._message_before, []
+
+    def slow(*args):
+        found = find(*args)
+        looks.append(found)
+        if len(looks) == look:
+            if change == "off":
+                chats.on = False
+            else:
+                chats.store.sessions.set_archived("chat", True)
+        return found
+
+    monkeypatch.setattr(chats.worker, "_message_before", slow)
+    chats.pass_()
+    assert bool(chats.messages) == (len(looks) < look)  # sent only when nothing changed before
+
+
+def test_a_question_behind_an_hourglass_needs_no_second_request(chats):
+    chats.answers = {**CALM, "asks": 1.0}
+    chats.says("Can it do more?", ANSWER)
+    assert (chats.title(), chats.pinned(), chats.messages) == ("✋ Contract review", True, [])
+
+
+def test_messages_that_were_sent_together_are_one_question(chats):
+    chats.says("Go on.")
+    chats.sql("INSERT INTO session_admissions (admission_id, request_id, principal_id, target_session_id, lineage_json,"
+              " payload_json, payload_digest, intent, status, outcome, owner_epoch, generation) SELECT 'b', 'b',"
+              " principal_id, target_session_id, '[]', ?, '', 'queue', 'terminal', 'completed', owner_epoch, generation"
+              " FROM session_admissions ORDER BY seq DESC LIMIT 1", json.dumps({"text": "Can it do more?"}))
+    chats.sql("UPDATE messages SET content = 'Go on. Can it do more?', display_metadata = json_object('submission_id',"
+              " display_metadata ->> 'submission_id', 'submission_ids', json_array(display_metadata ->> 'submission_id',"
+              " 'b')) WHERE role = 'user'")
+    chats.reply(ANSWER)
+    chats.pass_()
+    assert chats.pinned()
+    assert chats.messages == ["Go on.\n\nCan it do more?"]
+
+
+def test_a_message_from_a_platform_is_found_by_its_id_there(chats):
+    chats.says("Can it do more?")
+    chats.sql("UPDATE messages SET platform_message_id = display_metadata ->> 'submission_id', display_metadata = NULL"
+              " WHERE role = 'user'")
+    chats.reply(ANSWER)
+    chats.pass_()
+    assert chats.pinned()
+
+
+def test_an_agents_message_is_not_the_persons_question(chats):
+    chats.says("Go on.", "⏳ Nothing needs you.\n\nGoing on.")
+    chats.says("Are you at a safe point?", ANSWER, finite=True)
+    chats.pass_()
+    assert not chats.pinned()
+    assert chats.messages == ["Go on."]
+
+
+def test_an_answer_in_a_low_chat_is_not_pinned(chats, phone, mark):
+    chats.pass_()
+    mark("low")
+    chats.says("Can it do more?")
+    phone.reply(ANSWER)
+    chats.pass_()
+    assert (chats.pinned(), phone.wait()) == (False, [])
+
+
+def test_an_answer_behind_an_hourglass_notifies_once(chats, phone):
+    chats.says("Can it do more?")
+    phone.reply(ANSWER)
+    chats.pass_()
+    phone.reply("⏳ Nothing needs you.\n\nThe second half runs.")
+    chats.pass_()
+    assert (chats.pinned(), phone.wait()) == (True, [ANSWER])
+
+
+def test_an_answer_is_found_when_jev_is_back(chats):
+    chats.answers = RuntimeError("down")
+    chats.says("Can it do more?", ANSWER)
+    chats.pass_()
+    assert not chats.pinned()
+    chats.answers, chats.now = CALM, chats.now + 61
+    chats.pass_()
+    assert chats.pinned()
+
+
+def test_an_unpin_before_the_answer_is_judged_holds(chats):
+    chats.store.sessions.set_pinned("chat", True)
+    chats.answers = RuntimeError("down")
+    chats.says("Can it do more?", ANSWER)
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.answers, chats.now = CALM, chats.now + 61
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("⏳ Nothing needs you.\n\nThe second half runs.")
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+
+
+def test_an_answer_keeps_its_pin_through_compression(chats):
+    chats.says("Can it do more?", ANSWER)
+    chats.pass_()
+    _compress(chats)
+    chats.sql("INSERT INTO messages (session_id, role, content, timestamp) SELECT 'tip', role, content, timestamp"
+              " FROM messages WHERE content = ?", ANSWER)
+    chats.pass_()
+    assert chats.pinned("tip")
+    chats.reply("⏳ Nothing needs you.\n\nThe second half runs.", "tip")
+    chats.pass_()
+    assert chats.pinned("tip")
+    chats.says("Go on.", session_id="tip")
+    chats.pass_()
+    assert not chats.pinned("tip")
 
 
 @pytest.mark.parametrize("reply, status", [("✅ Sent.", "✅"), ("Approved?", "✋")])
@@ -2582,7 +2868,8 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
     # Each run uses a few kinds of events, so that these meet each other often enough to matter.
     kinds = pick.sample([("turn", "stop"), ("ask",), ("rename",), ("rename", "edit"), ("mark",), ("pin", "pin"),
                          ("pin", "late"), ("compress",), ("watch",), ("off", "on"), ("reload",), ("day",),
-                         ("archive",), ("type wait", "edit"), ("late",), ("clear", "rename"), ("hide", "pin")], 4)
+                         ("archive",), ("type wait", "edit"), ("late",), ("clear", "rename"), ("hide", "pin"),
+                         ("question",)], 4)
     # What the person set: the words, their marks, and whether they pinned it.
     words, marks, theirs, tip, count = "Contract review", set(), False, "chat", 0
 
@@ -2602,6 +2889,8 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
             chats.turn("started")
         elif event == "stop":
             chats.turn("terminal", "interrupted", mark=10**9)
+        elif event == "question":
+            chats.says("Can it do more?", ANSWER, session_id=tip)
         elif event == "ask":
             chats.open = {} if chats.open else {"chat": ["approval"]}
         elif event == "rename":
@@ -2687,6 +2976,9 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
                 pass  # no room to show what the pin is for
             elif chats.records.get("chat").chosen is not None:
                 pass  # the title shows what the person left there
+            elif "🐌" not in front and chats.records.get("chat").answer_at and not chats.worker._wrote_since(
+                    chats.reader, "chat", chats.records.get("chat").answered):
+                assert chats.pinned(tip), title  # an answer that they have not seen
             elif "🐌" in front or not ("✋" in front or "✅" in front and "⏱️" not in front):
                 assert chats.pinned(tip) == theirs, title
             else:
