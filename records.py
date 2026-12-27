@@ -77,7 +77,7 @@ class Record:
         if self.pin_about:
             return self.pin_about
         shown = DONE if self.written.status == "👀" else self.written.status
-        judged = verdict(self.marked, self.answers).status
+        judged = verdict(self.marked, self.answers, "").status  # by the rules of then, so without the reply's own word
         prompt = shown == NEEDS_YOU != judged
         return f"{NEEDS_YOU if prompt else judged or shown} {prompt} {self.reply_at}"
 

@@ -32,6 +32,9 @@ _APPROVED = re.compile(r"Approved\?\W*$")
 _HAND_LINE = re.compile(r"^\W*✋", re.M)
 _WAITING_LINE = re.compile(r"\*\*Waiting on")
 _ASKED = re.compile(r"^\W*✋.*\?\W*$|^\W*Approved\?\W*$", re.M)
+# The agent's own word, alone on the first line. On 1,257 real replies that open so, Jev overruled it once, wrongly: the
+# reply gave notes on a step that the person had just said they would do themselves.
+_ASKS_NOTHING = re.compile(r"⏳ Nothing needs you\.?[ \t]*(?:\n|$)")
 # The line that agents end a reply with while something runs: "**Waiting on**: the build. Expected: 20 minutes." The
 # time is prose, so these rules read how the agents write it, checked on 1,200 real replies. Not every wording is read.
 _WAIT = re.compile(r"^\W*Waiting on(?:\W*:|\*\*)(?:.*?\bExpected\b\W*(.+))?", re.M)
@@ -207,7 +210,7 @@ def ask_jev(reply: str, key: str, message: str = "") -> dict[str, float]:
     return values
 
 
-def verdict(marked: str, answers: dict[str, float] | None) -> Verdict:
+def verdict(marked: str, answers: dict[str, float] | None, reply: str) -> Verdict:
     """*answers* is ``None`` when Jev could not be asked: an unmarked reply then has no status,
     because ✅ could hide a question. Only the reply itself says that work goes on: a finished answer that mentions
     a scheduled check looks like a wait to Jev."""
@@ -215,5 +218,6 @@ def verdict(marked: str, answers: dict[str, float] | None) -> Verdict:
     if answers is None:
         return Verdict(status, False)
     if marked in ("", WAITING, LATER):
-        status = NEEDS_YOU if answers["asks"] >= ASKS_MIN else status or DONE
+        asks = answers["asks"] >= ASKS_MIN and not _ASKS_NOTHING.match(reply.strip())
+        status = NEEDS_YOU if asks else status or DONE
     return Verdict(status, answers["outside"] >= OUTSIDE_MIN)

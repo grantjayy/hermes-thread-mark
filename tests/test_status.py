@@ -166,6 +166,12 @@ def test_a_chat_moves_through_its_states(chats):
     ("I still need your yes or no.\n\n**Waiting on**: the test. Expected: 2 hours.", {**CALM, "asks": 0.9}, "✋"),
     ("I still need your yes or no.\n\n**Waiting on**: the builds. Expected: days.", {**CALM, "asks": 0.9}, "✋"),
     ("⏳ Nothing needs you.\n\n## Decisions\n\nApproved?", CALM, "✋"),
+    # Only that opening line overrules Jev: the agent said that nothing is asked, whatever the notes below sound like.
+    ("⏳ Nothing needs you.\n\nThe call to the plumber is yours. Tell me once it is done.\n\n**Waiting on**: the build. Expected: hours.",
+     {**CALM, "asks": 0.9}, "⏳"),
+    ("⏳ Nothing needs you.\n\nThe call to the plumber is yours.\n\n**Waiting on**: the trial. Expected: 3 days.",
+     {**CALM, "asks": 0.9}, "⏱️✅"),
+    ("⏳ Nothing needs you, except your yes or no on the index.", {**CALM, "asks": 0.9}, "✋"),
     ("⏳ Build in progress.\n✋ Can I release it?\n\n**Waiting on**: the check. Expected: 20 minutes.", CALM, "✋"),
     ("⏳ Running.\n\n**Waiting on**: the build. Expected: 20 minutes.\n**Waiting on**: the vendor. Expected: 3 days.",
      CALM, "⏳"),
@@ -557,7 +563,7 @@ def test_nothing_is_sent_when_the_chat_changes_while_the_message_is_looked_up(ch
 
 def test_a_question_behind_an_hourglass_needs_no_second_request(chats):
     chats.answers = {**CALM, "asks": 1.0}
-    chats.says("Can it do more?", ANSWER)
+    chats.says("Can it do more?", ANSWER.replace("Nothing needs you.", "The replay runs."))
     assert (chats.title(), chats.pinned(), chats.messages) == ("✋ Contract review", True, [])
 
 
@@ -3145,6 +3151,26 @@ def test_a_question_that_only_jev_finds_behind_an_hourglass_notifies(chats, phon
     phone.reply("⏳ Still building. I need your yes or no on the index first." + wait)
     chats.pass_()
     assert (chats.pinned(), len(phone.wait())) == (bool(asks), int(asks))
+
+
+def test_a_reply_that_says_it_needs_nothing_stays_quiet_whatever_jev_finds(chats, phone):
+    chats.answers = {**CALM, "asks": 1.0}
+    phone.reply("⏳ Nothing needs you.\n\nThe call to the plumber is yours. Tell me once it is done.")
+    chats.pass_()
+    assert (chats.title(), chats.pinned(), phone.wait()) == ("⏳ Contract review", False, [])
+
+
+def test_a_chat_that_an_earlier_version_took_for_a_question_is_corrected(chats):
+    chats.reply("⏳ Nothing needs you.\n\nThe call to the plumber is yours.")
+    chats.pass_()
+    chats.store.sessions.set_title("chat", "✋ Contract review")
+    chats.store.sessions.set_pinned("chat", True)
+    record = chats.records.get("chat")
+    chats.records.change("chat", written=record.written._replace(title="✋ Contract review", wanted="✋ Contract review", status="✋"),
+                         answers={**CALM, "asks": 0.88}, pinned=True, pin_seen=True,
+                         pin_about=f"✋ False {record.reply_at}")
+    chats.pass_()
+    assert (chats.title(), chats.pinned()) == ("⏳ Contract review", False)
 
 
 def test_a_question_in_the_first_part_of_a_reply_notifies(chats, phone):
