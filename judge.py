@@ -15,6 +15,8 @@ URL = "https://api.typesafe.ai/v1/systemone"
 MODEL = "jev-1.16.0"
 TIMEOUT_SECONDS = 5.0
 ASKS_MIN, OUTSIDE_MIN = 0.8, 0.95
+# Checked on 390 real replies that wait: 23 of them answered the person.
+ANSWERS_MIN = 0.8
 # What a reply says when it only waits for another day. That chat is finished for now, so it shows ⏱️✅.
 LATER = "later"
 # A longer wait does not end today.
@@ -79,6 +81,37 @@ QUESTIONS = {
             "false": {"what": "Only the user, the assistant's own workers, software jobs, reviews by AI workers, or a "
                               "scheduled time is pending, or nothing is pending",
                       "examples": ["Waiting on the review worker", "Approved?", "The check runs at 6 PM"]},
+        },
+    },
+}
+
+# About a reply that waits: whether the person can already read in it what they asked for. Two questions, because an
+# order gets a full report too, and a question can get a mere "I am looking into it".
+ANSWER_QUESTIONS = {
+    "wants_answer": {
+        "type": "noul",
+        "instructions": "Does the user's `message` ask to know or to be shown something: a question, a request for a "
+                        "status, an explanation, an opinion, a finding, or a link or file to look at?",
+        "criteria": {
+            "true": {"what": "The user wants to read an answer, also when the message orders something else besides",
+                     "examples": ["How far along is it?", "Status", "Show me the report",
+                                  "Yes. And why did the import fail", "I don't get what that means"]},
+            "false": {"what": "The user only approves, orders work, corrects, chooses or reports something",
+                      "examples": ["Y", "Approved", "Continue", "Add a search box to the page", "I restarted it"]},
+        },
+    },
+    "answers": {
+        "type": "noul",
+        "instructions": "Does the assistant's `reply` give the user the answer or information that their `message` "
+                        "asks for?",
+        "criteria": {
+            "true": {"what": "The message asks to know or see something, and the reply tells or shows it, at least "
+                             "in part",
+                     "examples": ["message: Is the server back? reply: Yes, it answers again since noon"]},
+            "false": {"what": "The message asks for nothing to read, or the reply only reports that work was "
+                              "approved, started or is still running, so the answer is still to come",
+                      "examples": ["message: Y reply: The fix is built and in review",
+                                   "message: Review the lease reply: The review is running, there is no result yet"]},
         },
     },
 }
@@ -151,16 +184,24 @@ def needs_jev(marked: str, reply: str) -> bool:
     return marked in ("", WAITING, LATER) or _MAY_WAIT_OUTSIDE.search(reply) is not None
 
 
-def ask_jev(reply: str, key: str) -> dict[str, float]:
-    """The probability of each question in :data:`QUESTIONS`. Raises on any HTTP or shape failure."""
-    text = reply.strip()
-    if len(text) > _HEAD_CHARS + _TAIL_CHARS:
-        text = f"{text[:_HEAD_CHARS]}\n...\n{text[-_TAIL_CHARS:]}"
-    response = httpx.post(URL, json={"model": MODEL, "state": {"reply": text}, "questions": QUESTIONS},
+def _shortened(text: str) -> str:
+    text = text.strip()
+    if len(text) <= _HEAD_CHARS + _TAIL_CHARS:
+        return text
+    return f"{text[:_HEAD_CHARS]}\n...\n{text[-_TAIL_CHARS:]}"
+
+
+def ask_jev(reply: str, key: str, message: str = "") -> dict[str, float]:
+    """The probability of each question in :data:`QUESTIONS`, or with the person's *message* in
+    :data:`ANSWER_QUESTIONS`. Raises on any HTTP or shape failure."""
+    questions, state = (ANSWER_QUESTIONS, {"message": message, "reply": reply}) if message else (
+        QUESTIONS, {"reply": reply})
+    response = httpx.post(URL, json={"model": MODEL, "state": {name: _shortened(text) for name, text in state.items()},
+                                     "questions": questions},
                           headers={"Authorization": f"Bearer {key}"}, timeout=TIMEOUT_SECONDS)
     response.raise_for_status()
     answers = response.json()["answers"]
-    values = {name: answers[name]["noul"] for name in QUESTIONS}
+    values = {name: answers[name]["noul"] for name in questions}
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1 for v in values.values()):
         raise ValueError(f"malformed Jev answer: {values!r}")
     return values

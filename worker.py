@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .judge import LATER, ask_jev, marked_status, needs_jev, nothing_new, verdict
+from .judge import ANSWERS_MIN, LATER, ask_jev, marked_status, needs_jev, nothing_new, verdict
 from .notify import AUTOMATIONS, PinnedOnly, Sender
 from .records import Record, Records, Written
 from .titles import DONE, MARKS, NEEDS_YOU, STATUSES, STOPPED, WAITING, compose_title, split_title
@@ -51,6 +51,12 @@ _ELIGIBLE = (
     f" AND COALESCE(created_source, '') NOT IN ({','.join(repr(s) for s in _NOT_A_PERSONS)})"
     " AND COALESCE(end_reason, '') != 'compression' AND COALESCE(title, '') != 'Bot Chat'")
 
+# The messages of a person to a conversation. Behind ``payload_json`` a row can be megabytes long, so find rows by this
+# and then read what else is needed.
+_THEIRS = "target_session_id = ? AND principal_id NOT LIKE 'automation:%' AND principal_id != 'cron-owner'"
+# An agent that writes to the chat through the command line runs one turn and leaves; a person's client stays.
+_TYPED = "json_extract(payload_json, '$.finite') IS NOT 1"
+
 
 class Served(NamedTuple):
     """The running gateway, this profile's session authority and its store."""
@@ -63,6 +69,13 @@ class Served(NamedTuple):
 class Reply(NamedTuple):
     text: str
     at: float  # also the reply's identity: compression copies a row with its time
+
+
+class Message(NamedTuple):
+    """What the person last asked or said."""
+
+    number: int  # in the queue
+    text: str
 
 
 @dataclass(frozen=True)
@@ -83,7 +96,7 @@ class Worker:
     def __init__(self, *, home: Path, root: Path, records: Records, enabled: Callable[[str], bool],
                  jev_key: Callable[[], str], redact: Callable[[str], str],
                  discord_names: Callable[[], bool] = lambda: True,
-                 ask: Callable[[str, str], dict[str, float]] = ask_jev, clock: Callable[[], float] = time.time,
+                 ask: Callable[..., dict[str, float]] = ask_jev, clock: Callable[[], float] = time.time,
                  pinned_push: Callable[[], bool] = lambda: False) -> None:
         self.home, self.root, self.records = home, root, records
         self.enabled, self.jev_key, self.redact = enabled, jev_key, redact
@@ -313,9 +326,7 @@ class Worker:
         """``(working on the person's message, their last turn stopped and nothing was said since)``."""
         owner = lineage[0]  # compression moves the transcript, never the queue
         # Only ``seq`` here: ``outcome`` is stored behind the message payload, which can be megabytes per row.
-        theirs = db.execute(
-            "SELECT seq FROM session_admissions WHERE target_session_id = ? AND principal_id NOT LIKE 'automation:%'"
-            " AND principal_id != 'cron-owner' ORDER BY seq DESC", (owner,)).fetchall()
+        theirs = db.execute(f"SELECT seq FROM session_admissions WHERE {_THEIRS} ORDER BY seq DESC", (owner,)).fetchall()
         for (seq,) in theirs:
             row = db.execute("SELECT request_id, status, outcome, owner_epoch, generation FROM session_admissions"
                              " WHERE seq = ?", (seq,)).fetchone()
@@ -341,6 +352,32 @@ class Worker:
                 " AND role = 'assistant' AND id <= ?", (*lineage, reply.at, mark)).fetchone() is not None
         return False, False
 
+    @staticmethod
+    def _message_before(db: sqlite3.Connection, lineage: tuple[str, ...], reply: Reply) -> Message | None:
+        """The last message that the person typed before *reply*, with what they added during that turn."""
+        owner = lineage[0]
+        shown = db.execute(f"SELECT MIN(id) FROM messages WHERE session_id IN ({','.join('?' * len(lineage))})"
+                           " AND timestamp = ? AND role = 'assistant'", (*lineage, reply.at)).fetchone()[0]
+        for (seq,) in db.execute(f"SELECT seq FROM session_admissions WHERE {_THEIRS} ORDER BY seq DESC",
+                                 (owner,)).fetchall():
+            turn = db.execute("SELECT owner_epoch, generation FROM session_admissions WHERE seq = ?", (seq,)).fetchone()
+            begun = db.execute("SELECT MAX(transcript_mark) FROM session_admissions WHERE target_session_id = ?"
+                               " AND owner_epoch = ? AND generation = ?", (owner, *turn)).fetchone()[0]
+            if begun is None or begun >= shown:
+                continue
+            said = db.execute("SELECT seq, json_extract(payload_json, '$.text') FROM session_admissions"
+                              f" WHERE {_THEIRS} AND owner_epoch = ? AND generation = ? AND {_TYPED} ORDER BY seq",
+                              (owner, *turn)).fetchall()
+            if said:
+                return Message(said[-1][0], "\n\n".join(text or "" for _, text in said).strip())
+        return None
+
+    @staticmethod
+    def _wrote_since(db: sqlite3.Connection, owner: str, number: int) -> bool:
+        """Whether the person typed something after their message *number*."""
+        return db.execute(f"SELECT 1 FROM session_admissions WHERE {_THEIRS} AND seq > ? AND {_TYPED}",
+                          (owner, number)).fetchone() is not None
+
     def _judge(self, db: sqlite3.Connection, store: Any, chat: Chat, lineage: tuple[str, ...], record: Record,
                reply: Reply) -> Record | None:
         """*record* with what the reply says; ``None`` when the chat changed before Jev could be asked. No database
@@ -348,12 +385,18 @@ class Worker:
         if reply.at != record.reply_at:
             record = replace(record, reply_at=reply.at, marked=marked_status(reply.text, reply.at), answers=None, ask_after=0.0,
                              ask_failures=0)
+            if record.marked not in (WAITING, LATER, STOPPED):
+                message = self._message_before(db, lineage, reply)
+                if message and message.number != record.answered:  # answered in the open, so a later ⏳ is only news
+                    record = replace(record, answered=message.number, answer_at=0.0)
             if not needs_jev(record.marked, reply.text):
                 return record
         elif not record.ask_after or self.clock() < record.ask_after:
             return record
         try:
             key, text = self.jev_key(), self.redact(reply.text)
+            message = self._message_before(db, lineage, reply) if record.marked == WAITING else None
+            asked = self.redact(message.text) if message and message.number != record.answered else ""
             # Both can take time, and so can the settings. Nothing leaves for a chat archived, untitled, moved, undone
             # or switched off meanwhile, so the last two checks look only at the database.
             allowed = self._allowed(db, chat.id, chat.root)
@@ -363,11 +406,15 @@ class Worker:
             if now is None or now.group != allowed.group or not record.parts(now.title)[2]:
                 return None
             answers = self.ask(text, key)
+            answered = bool(asked) and min(self.ask(text, key, asked).values()) >= ANSWERS_MIN
         except Exception as exc:
             failures = record.ask_failures + 1
             delay = min(RETRY_SECONDS * 2 ** (failures - 1), RETRY_MAX_SECONDS)
             logger.warning("session status: Jev failed for %s (%s), again in %.0fs", chat.id, type(exc).__name__, delay)
             return replace(record, ask_after=self.clock() + delay, ask_failures=failures)
+        if message and answered:
+            logger.info("session status: %s answers the person behind a ⏳", chat.id)
+            record = replace(record, answered=message.number, answer_at=reply.at)
         return replace(record, answers=answers, ask_after=0.0, ask_failures=0)
 
     # Deciding
@@ -431,6 +478,8 @@ class Worker:
         # Only what this pass judged is saved; /mark and the writes below own the other fields.
         stored = self.records.get(root)
         first = {} if stored and not stored.idle else {"written": before.written, "found_wait": before.found_wait}
+        if (record.answered, record.answer_at) != (before.answered, before.answer_at):  # else an unpin may have ended it
+            first |= {"answered": record.answered, "answer_at": record.answer_at}
         record = self.records.change(
             root, known=True, auto_wait=auto_wait, reply_at=record.reply_at, marked=record.marked, answers=record.answers,
             ask_after=record.ask_after, ask_failures=record.ask_failures, chosen=chosen,
@@ -444,14 +493,20 @@ class Worker:
         # An old result gets no new pin, but time alone never takes one away.
         recent = self.clock() - record.reply_at < OLD_SECONDS or record.pinned and chat.pinned
         waiting = waiting or "⏱" in chat.title
-        wants_pin = bool(base) and recent and (status == NEEDS_YOU or status == DONE and not waiting)
+        # An answer to the person keeps its pin whatever the chat does next, until they unpin it or write again.
+        if record.answer_at and (reply is None or reply.at < record.answer_at):  # they undid it
+            record = self.records.change(root, answer_at=0.0)
+        unread = bool(record.answer_at) and not self._wrote_since(db, root, record.answered)
+        wants_pin = bool(base) and recent and (status == NEEDS_YOU or status == DONE and not waiting or unread)
         if chosen and shown != status:  # they gave it another status, so they have seen what the pin was for
             wants_pin = shown == NEEDS_YOU
+            self.records.change(root, answer_at=0.0)
         wants_pin = "low" not in marks and (waits or wants_pin)
         self._pin(served.store, chat, record, wants_pin, about, noticed.about())
         if reply and (judged.status or record.ask_failures or "low" in marks):
             # What the reply earns by itself: an open prompt or the next turn does not change that.
-            earns = "low" not in marks and (judged.status == NEEDS_YOU or judged.status == DONE and not waiting)
+            earns = "low" not in marks and (judged.status == NEEDS_YOU or judged.status == DONE and not waiting
+                                            or record.answer_at == reply.at)
             self.push.report(root, reply.at, earns if judged.status or "low" in marks else None)
         if chat.source == "discord" and chat.title and not busy:
             on = self.discord_names()
@@ -513,8 +568,8 @@ class Worker:
         for root, record in self.records.all().items():
             if not (record.idle or record.pin_refused) and self._active() and db.execute(
                     "SELECT 1 FROM sessions WHERE id = ? AND archived = 1", (store.lineage.tip(root),)).fetchone():
-                self.records.change(root, pinned=False, pin_seen=False, pin_refused=True,
-                                    pin_about=record.about())
+                self.records.change(root, pinned=False, pin_seen=False, pin_refused=True, pin_about=record.about(),
+                                    answer_at=0.0)
 
     def _pin(self, store: Any, chat: Chat, record: Record, pin: bool, about: str, was_about: str) -> None:
         """Pin the chat or take our pin off. A person who unpins it, whoever had pinned it, has seen what it was
