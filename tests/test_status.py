@@ -87,6 +87,9 @@ class Chats:
         self.sql("UPDATE session_admissions SET payload_json = ?, generation = 1 + (SELECT MAX(generation) FROM"
                  " session_admissions) WHERE status = 'started' AND target_session_id = ?",
                  json.dumps({"text": text, **payload}), root)
+        self.now += 1
+        self.sql("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                 session_id, text, self.now)
         for reply in replies:
             self.reply(reply, session_id)
         self.turn_ends(root)
@@ -482,14 +485,50 @@ def test_an_answer_that_comes_with_a_background_result_is_pinned(chats):
     assert chats.pinned()
 
 
-def test_a_question_that_was_answered_in_the_open_is_not_answered_again(chats):
-    chats.says("Can it do more?", "✅ Yes, large audits.")
+@pytest.mark.parametrize("first", ["⏳ Nothing needs you.\n\nI am looking into it.", "I started both. No results yet."])
+def test_other_work_that_finishes_first_does_not_use_up_the_question(chats, phone, first):
+    chats.says("Can it do more?", first)
     chats.pass_()
-    assert chats.pinned()
-    chats.reply(ANSWER)  # a background result later
+    chats.reply("✅ That build passed.")
     chats.pass_()
-    assert not chats.pinned()
-    assert chats.messages == []
+    phone.reply(ANSWER)
+    chats.pass_()
+    assert (chats.pinned(), phone.wait()) == (True, [ANSWER])
+
+
+@pytest.mark.parametrize("gone", ["undone", "hidden"])
+def test_a_message_that_the_chat_does_not_show_is_not_sent(chats, gone):
+    chats.says("Can it do more?")
+    chats.sql(f"UPDATE messages SET {'active = 0' if gone == 'undone' else 'display_kind = ' + repr('hidden')}"
+              " WHERE role = 'user'")
+    chats.reply(ANSWER)
+    chats.pass_()
+    assert (chats.pinned(), chats.asked, chats.messages) == (False, [ANSWER], [])
+
+
+@pytest.mark.parametrize("change", ["off", "archive", "clear", "undo", "undo the question"])
+def test_the_message_is_not_sent_when_the_chat_changed_during_the_first_request(chats, change):
+    chats.says("Can it do more?", ANSWER)
+
+    def during():
+        if change == "off":
+            chats.on = False
+        elif change == "archive":
+            chats.store.sessions.set_archived("chat", True)
+        elif change == "clear":
+            chats.store.sessions.set_title("chat", None)
+        else:
+            chats.sql("UPDATE messages SET active = 0 WHERE role = ?", "assistant" if change == "undo" else "user")
+
+    chats.during_jev = during
+    chats.pass_()
+    assert (len(chats.asked), chats.messages) == (1, [])
+
+
+def test_a_question_behind_an_hourglass_needs_no_second_request(chats):
+    chats.answers = {**CALM, "asks": 1.0}
+    chats.says("Can it do more?", ANSWER)
+    assert (chats.title(), chats.pinned(), chats.messages) == ("✋ Contract review", True, [])
 
 
 def test_what_the_person_adds_during_a_turn_belongs_to_the_question(chats):
@@ -498,6 +537,8 @@ def test_what_the_person_adds_during_a_turn_belongs_to_the_question(chats):
               " payload_json, payload_digest, intent, status, outcome, owner_epoch, generation) SELECT 'b', 'b',"
               " principal_id, target_session_id, '[]', ?, '', 'steer', 'terminal', 'steered', owner_epoch, generation"
               " FROM session_admissions ORDER BY seq DESC LIMIT 1", json.dumps({"text": "Can it do more?"}))
+    chats.sql("INSERT INTO messages (session_id, role, content, timestamp, display_kind) VALUES"
+              " ('chat', 'user', 'Can it do more?', ?, 'steer')", chats.now)
     chats.reply(ANSWER)
     chats.pass_()
     assert chats.pinned()

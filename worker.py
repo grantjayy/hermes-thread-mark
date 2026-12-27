@@ -354,9 +354,10 @@ class Worker:
 
     @staticmethod
     def _message_before(db: sqlite3.Connection, lineage: tuple[str, ...], reply: Reply) -> Message | None:
-        """The last message that the person typed before *reply*, with what they added during that turn."""
-        owner = lineage[0]
-        shown = db.execute(f"SELECT MIN(id) FROM messages WHERE session_id IN ({','.join('?' * len(lineage))})"
+        """The last message that the person typed before *reply*, with what they added during that turn. The queue keeps
+        messages that the person undid and hidden ones that an app wrote, so only those that the chat shows count."""
+        owner, chain = lineage[0], f"session_id IN ({','.join('?' * len(lineage))})"
+        shown = db.execute(f"SELECT MIN(id) FROM messages WHERE {chain}"
                            " AND timestamp = ? AND role = 'assistant'", (*lineage, reply.at)).fetchone()[0]
         for (seq,) in db.execute(f"SELECT seq FROM session_admissions WHERE {_THEIRS} ORDER BY seq DESC",
                                  (owner,)).fetchall():
@@ -365,11 +366,15 @@ class Worker:
                                " AND owner_epoch = ? AND generation = ?", (owner, *turn)).fetchone()[0]
             if begun is None or begun >= shown:
                 continue
-            said = db.execute("SELECT seq, json_extract(payload_json, '$.text') FROM session_admissions"
-                              f" WHERE {_THEIRS} AND owner_epoch = ? AND generation = ? AND {_TYPED} ORDER BY seq",
-                              (owner, *turn)).fetchall()
+            queued = db.execute("SELECT seq, json_extract(payload_json, '$.text') FROM session_admissions"
+                                f" WHERE {_THEIRS} AND owner_epoch = ? AND generation = ? AND {_TYPED} ORDER BY seq",
+                                (owner, *turn)).fetchall()
+            said = [(number, text.strip()) for number, text in queued if text and text.strip() and db.execute(
+                f"SELECT 1 FROM messages WHERE {chain} AND id > ? AND id < ? AND role = 'user'"
+                " AND (active = 1 OR compacted = 1) AND COALESCE(display_kind, '') IN ('', 'steer')"
+                " AND instr(content, ?) > 0", (*lineage, begun, shown, text.strip())).fetchone()]
             if said:
-                return Message(said[-1][0], "\n\n".join(text or "" for _, text in said).strip())
+                return Message(said[-1][0], "\n\n".join(text for _, text in said))
         return None
 
     @staticmethod
@@ -377,6 +382,16 @@ class Worker:
         """Whether the person typed something after their message *number*."""
         return db.execute(f"SELECT 1 FROM session_admissions WHERE {_THEIRS} AND seq > ? AND {_TYPED}",
                           (owner, number)).fetchone() is not None
+
+    def _may_send(self, db: sqlite3.Connection, store: Any, chat: Chat, lineage: tuple[str, ...], record: Record,
+                  reply: Reply) -> bool:
+        """Nothing leaves for a chat archived, untitled, moved, undone or switched off meanwhile. The settings can take
+        time to read, so the last two checks look only at the database."""
+        allowed = self._allowed(db, chat.id, chat.root)
+        if allowed is None or self._last_reply(db, store, lineage) != reply:
+            return False
+        now = self._chat(db, chat.id, chat.root)
+        return now is not None and now.group == allowed.group and bool(record.parts(now.title)[2])
 
     def _judge(self, db: sqlite3.Connection, store: Any, chat: Chat, lineage: tuple[str, ...], record: Record,
                reply: Reply, waits: bool) -> Record | None:
@@ -386,37 +401,35 @@ class Worker:
             record = replace(record, reply_at=reply.at, marked=marked_status(reply.text, reply.at), answers=None, ask_after=0.0,
                              ask_failures=0)
             if not needs_jev(record.marked, reply.text) and not (waits and record.marked == DONE):
-                message = None if record.marked == STOPPED else self._message_before(db, lineage, reply)
-                if message and message.number != record.answered:  # answered in the open, so a later ⏳ is only news
-                    record = replace(record, answered=message.number, answer_at=0.0)
                 return record
         elif not record.ask_after or self.clock() < record.ask_after:
             return record
+        message, answers, answers_them = None, None, False
         try:
             key, text = self.jev_key(), self.redact(reply.text)
-            message = self._message_before(db, lineage, reply)
-            asked = self.redact(message.text) if message and message.number != record.answered else ""
-            # Both can take time, and so can the settings. Nothing leaves for a chat archived, untitled, moved, undone
-            # or switched off meanwhile, so the last two checks look only at the database.
-            allowed = self._allowed(db, chat.id, chat.root)
-            if allowed is None or self._last_reply(db, store, lineage) != reply:
-                return None
-            now = self._chat(db, chat.id, chat.root)
-            if now is None or now.group != allowed.group or not record.parts(now.title)[2]:
-                return None
-            answers = self.ask(text, key) if needs_jev(record.marked, reply.text) else None
+            if needs_jev(record.marked, reply.text):
+                if not self._may_send(db, store, chat, lineage, record, reply):
+                    return None
+                answers = self.ask(text, key)
+            judged = verdict(record.marked, answers)
             # A chat with a ⏳ or a ⏱️ gets no pin by its status, so an answer in it would stay unseen.
-            hidden = waits or record.marked in (WAITING, LATER) or verdict(record.marked, answers).outside
-            answers_them = hidden and bool(asked) and min(self.ask(text, key, asked).values()) >= ANSWERS_MIN
+            if judged.status != NEEDS_YOU and (waits or record.marked in (WAITING, LATER) or judged.outside):
+                message = self._message_before(db, lineage, reply)
+            if message and message.number != record.answered:
+                asked = self.redact(message.text)
+                # Again, because Jev took time. The message is read again too: the person can have undone it.
+                if (not self._may_send(db, store, chat, lineage, record, reply)
+                        or self._message_before(db, lineage, reply) != message):
+                    return None
+                answers_them = min(self.ask(text, key, asked).values()) >= ANSWERS_MIN
         except Exception as exc:
             failures = record.ask_failures + 1
             delay = min(RETRY_SECONDS * 2 ** (failures - 1), RETRY_MAX_SECONDS)
             logger.warning("session status: Jev failed for %s (%s), again in %.0fs", chat.id, type(exc).__name__, delay)
             return replace(record, ask_after=self.clock() + delay, ask_failures=failures)
-        if answers_them:
+        if message and answers_them:
             logger.info("session status: %s answers the person in a chat that waits", chat.id)
-        if message and message.number != record.answered and (answers_them or not hidden):
-            record = replace(record, answered=message.number, answer_at=reply.at if answers_them else 0.0)
+            record = replace(record, answered=message.number, answer_at=reply.at)
         return replace(record, answers=answers, ask_after=0.0, ask_failures=0)
 
     # Deciding
