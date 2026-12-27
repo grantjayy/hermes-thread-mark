@@ -379,23 +379,22 @@ class Worker:
                           (owner, number)).fetchone() is not None
 
     def _judge(self, db: sqlite3.Connection, store: Any, chat: Chat, lineage: tuple[str, ...], record: Record,
-               reply: Reply) -> Record | None:
-        """*record* with what the reply says; ``None`` when the chat changed before Jev could be asked. No database
-        read stays open while Jev is asked."""
+               reply: Reply, waits: bool) -> Record | None:
+        """*record* with what the reply says; ``None`` when the chat changed before Jev could be asked. *waits*: the
+        chat has a ⏱️ whatever the reply says. No database read stays open while Jev is asked."""
         if reply.at != record.reply_at:
             record = replace(record, reply_at=reply.at, marked=marked_status(reply.text, reply.at), answers=None, ask_after=0.0,
                              ask_failures=0)
-            if record.marked not in (WAITING, LATER, STOPPED):
-                message = self._message_before(db, lineage, reply)
+            if not needs_jev(record.marked, reply.text) and not (waits and record.marked == DONE):
+                message = None if record.marked == STOPPED else self._message_before(db, lineage, reply)
                 if message and message.number != record.answered:  # answered in the open, so a later ⏳ is only news
                     record = replace(record, answered=message.number, answer_at=0.0)
-            if not needs_jev(record.marked, reply.text):
                 return record
         elif not record.ask_after or self.clock() < record.ask_after:
             return record
         try:
             key, text = self.jev_key(), self.redact(reply.text)
-            message = self._message_before(db, lineage, reply) if record.marked == WAITING else None
+            message = self._message_before(db, lineage, reply)
             asked = self.redact(message.text) if message and message.number != record.answered else ""
             # Both can take time, and so can the settings. Nothing leaves for a chat archived, untitled, moved, undone
             # or switched off meanwhile, so the last two checks look only at the database.
@@ -405,16 +404,19 @@ class Worker:
             now = self._chat(db, chat.id, chat.root)
             if now is None or now.group != allowed.group or not record.parts(now.title)[2]:
                 return None
-            answers = self.ask(text, key)
-            answered = bool(asked) and min(self.ask(text, key, asked).values()) >= ANSWERS_MIN
+            answers = self.ask(text, key) if needs_jev(record.marked, reply.text) else None
+            # A chat with a ⏳ or a ⏱️ gets no pin by its status, so an answer in it would stay unseen.
+            hidden = waits or record.marked in (WAITING, LATER) or verdict(record.marked, answers).outside
+            answers_them = hidden and bool(asked) and min(self.ask(text, key, asked).values()) >= ANSWERS_MIN
         except Exception as exc:
             failures = record.ask_failures + 1
             delay = min(RETRY_SECONDS * 2 ** (failures - 1), RETRY_MAX_SECONDS)
             logger.warning("session status: Jev failed for %s (%s), again in %.0fs", chat.id, type(exc).__name__, delay)
             return replace(record, ask_after=self.clock() + delay, ask_failures=failures)
-        if message and answered:
-            logger.info("session status: %s answers the person behind a ⏳", chat.id)
-            record = replace(record, answered=message.number, answer_at=reply.at)
+        if answers_them:
+            logger.info("session status: %s answers the person in a chat that waits", chat.id)
+        if message and message.number != record.answered and (answers_them or not hidden):
+            record = replace(record, answered=message.number, answer_at=reply.at if answers_them else 0.0)
         return replace(record, answers=answers, ask_after=0.0, ask_failures=0)
 
     # Deciding
@@ -437,7 +439,8 @@ class Worker:
         if reply and reply.at == before.reply_at:  # an earlier version can have read the same reply by other rules
             before = replace(before, marked=marked_status(reply.text, reply.at))
         if reply and before.parts(chat.title)[2]:
-            record = self._judge(db, served.store, chat, lineage, before, reply)
+            waits = "⏱" in chat.title or not outside.isdisjoint((*lineage, chat.session_key))
+            record = self._judge(db, served.store, chat, lineage, before, reply, waits)
         elif reply and reply.at != before.reply_at:  # nothing of an untitled chat is sent; Jev is due once it has a title
             marked = marked_status(reply.text, reply.at)
             due = self.clock() if needs_jev(marked, reply.text) else 0.0
@@ -581,7 +584,8 @@ class Worker:
         elif not pin and ours:
             _flip_pin(store, chat.id, False)
             ours = pinned = False
-        self.records.change(chat.root, pinned=ours, pin_refused=refused, pin_seen=pinned, pin_about=about)
+        seen = {"answer_at": 0.0} if refused else {}  # else the next reply would pin the chat for an answer in this one
+        self.records.change(chat.root, pinned=ours, pin_refused=refused, pin_seen=pinned, pin_about=about, **seen)
 
     def _sync_thread(self, served: Served, chat: Chat, title: str, *, leave: bool = False) -> bool:
         """Give the Discord thread this title, one rename at a time, the newest title next. With *leave* (switched

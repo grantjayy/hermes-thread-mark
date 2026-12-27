@@ -23,6 +23,9 @@ NOW = 1_800_000_000.0
 CALM = {"asks": 0.0, "outside": 0.0}
 ANSWER = "⏳ Nothing needs you.\n\nYes, it also fits large audits.\n\n**Waiting on**: the replay. Expected: an hour."
 
+LATER_ANSWERS = ("✅ Yes, it is on.\n\n**Waiting on**: the check. Expected: Monday in 3 days.",
+                 "No, Sam has not replied.", "✅ On since noon.")
+
 
 class Chats:
     """One profile's store, a worker on it, and the rows the gateway would write."""
@@ -46,7 +49,7 @@ class Chats:
     def _ask(self, text, key, message=""):
         if message:
             self.messages.append(message)
-            return {"wants_answer": float("?" in message), "answers": float(text == ANSWER)}
+            return {"wants_answer": float("?" in message), "answers": float(text in (ANSWER, *LATER_ANSWERS))}
         self.asked.append(text)
         if self.during_jev:
             self.during_jev()
@@ -402,6 +405,30 @@ def test_an_answer_behind_an_hourglass_is_pinned_while_the_work_goes_on(chats):
     assert not chats.pinned()
 
 
+@pytest.mark.parametrize("message, pinned", [("Is it on?", True), ("Y", False)])
+@pytest.mark.parametrize("wait, reply", [("reply", LATER_ANSWERS[0]), ("jev", LATER_ANSWERS[1]),
+                                         ("watch", LATER_ANSWERS[2]), ("mark", LATER_ANSWERS[2])])
+def test_a_finished_chat_that_waits_is_pinned_only_for_an_answer(chats, phone, mark, wait, reply, message, pinned):
+    chats.pass_()
+    if wait == "jev":
+        chats.answers = {**CALM, "outside": 0.99}
+    elif wait == "watch":
+        _watch(chats, "sms")
+    elif wait == "mark":
+        mark("wait")
+    chats.says(message)
+    phone.reply(reply)
+    assert (chats.title(), chats.pinned()) == ("⏱️✅ Contract review", pinned)
+    assert phone.wait() == ([reply] if pinned else [])
+    phone.reply("✅ Still the same.\n\n**Waiting on**: the check. Expected: Monday in 3 days.")
+    assert (chats.title(), chats.pinned()) == ("⏱️✅ Contract review", pinned)
+    assert phone.wait() == ([reply] if pinned else [])
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
+
+
 @pytest.mark.parametrize("seen", ["unpin", "unpin during jev", "write", "archive", "another emoji", "undo"])
 def test_a_seen_answer_is_not_pinned_again(chats, seen):
     chats.says("Can it do more?", ANSWER)
@@ -511,6 +538,22 @@ def test_an_answer_is_found_when_jev_is_back(chats):
     chats.answers, chats.now = CALM, chats.now + 61
     chats.pass_()
     assert chats.pinned()
+
+
+def test_an_unpin_before_the_answer_is_judged_holds(chats):
+    chats.store.sessions.set_pinned("chat", True)
+    chats.answers = RuntimeError("down")
+    chats.says("Can it do more?", ANSWER)
+    chats.pass_()
+    chats.store.sessions.set_pinned("chat", False)
+    chats.pass_()
+    chats.answers, chats.now = CALM, chats.now + 61
+    chats.pass_()
+    assert not chats.pinned()
+    chats.reply("⏳ Nothing needs you.\n\nThe second half runs.")
+    chats.pass_()
+    chats.pass_()
+    assert not chats.pinned()
 
 
 def test_an_answer_keeps_its_pin_through_compression(chats):

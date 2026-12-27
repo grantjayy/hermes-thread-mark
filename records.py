@@ -45,8 +45,8 @@ class Record:
     answers: dict[str, float] | None = None
     ask_after: float = 0.0
     ask_failures: int = 0
-    # The person's last message that has its answer, by its number in the queue, and the reply that answered it behind a
-    # ⏳, by its time. 0: the answer needs no pin of its own, or the person has seen it.
+    # The person's last message that has its answer, by its number in the queue, and the reply that answered it in a chat
+    # that waits (⏳ or ⏱️), by its time. 0: the answer needs no pin of its own, or the person has seen it.
     answered: int = 0
     answer_at: float = 0.0
     # The session key of the Discord thread that this chat renamed: one chat at a time answers for a thread. What the
