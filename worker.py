@@ -354,8 +354,9 @@ class Worker:
 
     @staticmethod
     def _message_before(db: sqlite3.Connection, lineage: tuple[str, ...], reply: Reply) -> Message | None:
-        """The last message that the person typed before *reply*, with what they added during that turn. The queue keeps
-        messages that the person undid and hidden ones that an app wrote, so only those that the chat shows count."""
+        """The last message that the person typed before *reply*, as the chat shows it. The queue also keeps messages that
+        they undid and hidden ones that an app wrote, so a text counts only when its own row is shown: the row has the
+        id of the request, or of the message on its platform. What is added to a running turn has no such row."""
         owner, chain = lineage[0], f"session_id IN ({','.join('?' * len(lineage))})"
         shown = db.execute(f"SELECT MIN(id) FROM messages WHERE {chain}"
                            " AND timestamp = ? AND role = 'assistant'", (*lineage, reply.at)).fetchone()[0]
@@ -366,15 +367,18 @@ class Worker:
                                " AND owner_epoch = ? AND generation = ?", (owner, *turn)).fetchone()[0]
             if begun is None or begun >= shown:
                 continue
-            queued = db.execute("SELECT seq, json_extract(payload_json, '$.text') FROM session_admissions"
-                                f" WHERE {_THEIRS} AND owner_epoch = ? AND generation = ? AND {_TYPED} ORDER BY seq",
-                                (owner, *turn)).fetchall()
-            said = [(number, text.strip()) for number, text in queued if text and text.strip() and db.execute(
-                f"SELECT 1 FROM messages WHERE {chain} AND id > ? AND id < ? AND role = 'user'"
-                " AND (active = 1 OR compacted = 1) AND COALESCE(display_kind, '') IN ('', 'steer')"
-                " AND instr(content, ?) > 0", (*lineage, begun, shown, text.strip())).fetchone()]
+            typed = db.execute("SELECT seq, request_id, json_extract(payload_json, '$.text') FROM session_admissions"
+                               f" WHERE {_THEIRS} AND owner_epoch = ? AND generation = ? AND {_TYPED} ORDER BY seq",
+                               (owner, *turn)).fetchall()
+            said = [text.strip() for _, request, text in typed if text and text.strip() and db.execute(
+                f"SELECT 1 FROM messages WHERE {chain} AND id > ? AND role = 'user'"
+                " AND (active = 1 OR compacted = 1)"
+                " AND _compressed_summary = 0 AND COALESCE(display_kind, '') = '' AND (platform_message_id = ?"
+                " OR json_extract(display_metadata, '$.submission_id') = ? OR EXISTS (SELECT 1 FROM"
+                " json_each(display_metadata, '$.submission_ids') WHERE value = ?))",
+                (*lineage, begun, request, request, request)).fetchone()]
             if said:
-                return Message(said[-1][0], "\n\n".join(text for _, text in said))
+                return Message(typed[-1][0], "\n\n".join(said))
         return None
 
     @staticmethod
@@ -417,9 +421,8 @@ class Worker:
                 message = self._message_before(db, lineage, reply)
             if message and message.number != record.answered:
                 asked = self.redact(message.text)
-                # Again, because Jev took time. The message is read again too: the person can have undone it.
-                if (not self._may_send(db, store, chat, lineage, record, reply)
-                        or self._message_before(db, lineage, reply) != message):
+                # Again, because Jev took time, and last. Undoing the message undoes the reply too, so this sees both.
+                if not self._may_send(db, store, chat, lineage, record, reply):
                     return None
                 answers_them = min(self.ask(text, key, asked).values()) >= ANSWERS_MIN
         except Exception as exc:
