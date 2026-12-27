@@ -417,7 +417,7 @@ class Worker:
                 if not self._may_send(db, store, chat, lineage, record, reply):
                     return None
                 answers = self.ask(text, key)
-            judged = verdict(record.marked, answers)
+            judged = verdict(record.marked, answers, reply.text)
             # A chat with a ⏳ or a ⏱️ gets no pin by its status, so an answer in it would stay unseen.
             if judged.status != NEEDS_YOU and (waits or record.marked in (WAITING, LATER) or judged.outside):
                 message = self._message_before(db, lineage, reply)
@@ -483,7 +483,7 @@ class Worker:
             return  # a newer reply came meanwhile
         waits = root in asked
         working, stopped = self._turn(db, served.store, lineage, reply)
-        judged = verdict(record.marked, record.answers)
+        judged = verdict(record.marked, record.answers, reply.text if reply else "")
         if reply and judged.status == WAITING and chat.reset_at > reply.at:
             stopped = True  # what the reply waits for reports to the chat that /new opened
         status = (NEEDS_YOU if waits else WAITING if working else STOPPED if stopped else judged.status if reply else "")
