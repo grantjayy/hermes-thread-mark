@@ -356,7 +356,8 @@ class Worker:
     def _message_before(db: sqlite3.Connection, lineage: tuple[str, ...], reply: Reply) -> Message | None:
         """The last message that the person typed before *reply*, as the chat shows it. The queue also keeps messages that
         they undid and hidden ones that an app wrote, so a text counts only when its own row is shown: the row has the
-        id of the request, or of the message on its platform. What is added to a running turn has no such row."""
+        id of the request, or of the message on its platform. What is added to a running turn has no such row. A prompt
+        that a policy hook withheld from the model is shown to the person only."""
         owner, chain = lineage[0], f"session_id IN ({','.join('?' * len(lineage))})"
         shown = db.execute(f"SELECT MIN(id) FROM messages WHERE {chain}"
                            " AND timestamp = ? AND role = 'assistant'", (*lineage, reply.at)).fetchone()[0]
@@ -373,7 +374,8 @@ class Worker:
             said = [text.strip() for _, request, text in typed if text and text.strip() and db.execute(
                 f"SELECT 1 FROM messages WHERE {chain} AND id > ? AND role = 'user'"
                 " AND (active = 1 OR compacted = 1)"
-                " AND _compressed_summary = 0 AND COALESCE(display_kind, '') = '' AND (platform_message_id = ?"
+                " AND _compressed_summary = 0 AND COALESCE(display_kind, '') = ''"
+                " AND json_extract(display_metadata, '$.withheld_prompt') IS NULL AND (platform_message_id = ?"
                 " OR json_extract(display_metadata, '$.submission_id') = ? OR EXISTS (SELECT 1 FROM"
                 " json_each(display_metadata, '$.submission_ids') WHERE value = ?))",
                 (*lineage, begun, request, request, request)).fetchone()]

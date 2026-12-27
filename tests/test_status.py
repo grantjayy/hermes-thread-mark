@@ -501,8 +501,10 @@ def test_other_work_that_finishes_first_does_not_use_up_the_question(chats, phon
     assert (chats.pinned(), phone.wait()) == (True, [ANSWER])
 
 
-@pytest.mark.parametrize("gone", ["active = 0", "display_kind = 'hidden'", "display_kind = 'hidden', compacted = 1"])
-def test_a_message_that_the_chat_does_not_show_is_not_sent(chats, gone):
+@pytest.mark.parametrize("gone", [
+    "active = 0", "display_kind = 'hidden'", "display_kind = 'hidden', compacted = 1",
+    "content = '[Message withheld]', display_metadata = json_set(display_metadata, '$.withheld_prompt', content)"])
+def test_a_message_that_the_chat_does_not_show_or_a_policy_withheld_is_not_sent(chats, gone):
     chats.says("Can it do more?")
     chats.sql(f"UPDATE messages SET {gone} WHERE role = 'user'")
     for summary in (0, 1):  # others can quote it, as the summary of a compaction does
