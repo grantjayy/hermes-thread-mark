@@ -168,6 +168,13 @@ def register(ctx) -> None:
                 return on and group in {str(chat) for chat in listed}
         return False  # they keep changing, so this group waits for the next pass
 
+    def redact(text: str) -> str:
+        """*text* as it may leave the machine. ``ctx.redact_text`` leaves a bare ``Bearer <token>`` readable, and the
+        egress scrub alone would show the ends of a key that ``ctx.redact_text`` replaces whole."""
+        from agent.redact import redact_for_egress
+
+        return redact_for_egress(ctx.redact_text(text, force=True), urls=True)
+
     data = Path(ctx.state.data_dir)
     # Off and never on: no file, no thread.
     records = Records(data) if enabled() or (data / "status.sqlite3").exists() else None
@@ -184,7 +191,7 @@ def register(ctx) -> None:
         return
 
     worker = Worker(home=home, root=root, records=records, enabled=enabled, jev_key=lambda: _jev_key(home),
-                    redact=lambda text: ctx.redact_text(text, force=True),
+                    redact=redact,
                     discord_names=lambda: in_home(lambda: ctx.get_config("session_status_discord", True)) is True,
                     pinned_push=lambda: in_home(lambda: ctx.get_config("push_pinned_only", False)) is True)
     ctx.on_unload(worker.stop.set)

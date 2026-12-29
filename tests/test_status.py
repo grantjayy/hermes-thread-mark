@@ -2773,6 +2773,43 @@ def test_switched_on_it_runs_until_the_plugin_is_unloaded(plugin):  # noqa: F811
     assert workers() == []
 
 
+@pytest.mark.parametrize("secret", ["Bearer {}", "sk-proj-{}"], ids=["bare-bearer", "provider-key"])
+def test_credentials_do_not_reach_jev(chats, plugin, monkeypatch, secret):  # noqa: F811
+    """With the scrub that the plugin registers, in the real request: the reply, and the message sent along with it."""
+    import httpx
+    import yaml
+    from hermes_cli.plugins import discover_plugins
+
+    entry = {"hermes-thread-mark": {"settings": {"session_status": True}}}
+    (plugin.manager.owner_home / "config.yaml").write_text(
+        yaml.safe_dump({"plugins": {"enabled": ["hermes-thread-mark"], "entries": entry}}))
+    discover_plugins(force=True)
+    (thread,) = [t for t in threading.enumerate() if t.name == "session-status"]
+    registered = thread._target.__self__
+    registered.stop.set()
+    thread.join(timeout=10)
+
+    sent = []
+
+    def answer(request):
+        sent.append(json.loads(request.content)["state"])
+        return httpx.Response(200, json={"answers": {name: {"noul": 0.0} for name in (
+            "asks", "outside", "wants_answer", "answers")}})
+
+    client = httpx.Client(transport=httpx.MockTransport(answer))
+    monkeypatch.setattr(httpx, "post", client.post)
+    chats.worker.redact = registered.redact
+    chats.worker.ask = importlib.import_module(f"{chats.worker_module.__package__}.judge").ask_jev
+    secret = secret.format("NotARealKey1" * 3)
+    chats.says(f"Does {secret} still work?", ANSWER.replace("Yes,", f"Yes, {secret} works,"))
+    chats.pass_()
+
+    assert [sorted(state) for state in sent] == [["reply"], ["message", "reply"]]
+    assert sent[1]["message"].startswith("Does ") and sent[1]["message"].endswith(" still work?")
+    assert all(state["reply"].endswith("**Waiting on**: the replay. Expected: an hour.") for state in sent)
+    assert not [text for state in sent for text in state.values() if "Key1" in text]  # not even the end of it
+
+
 @pytest.mark.parametrize("change", ["off", "unlisted"])
 def test_the_settings_are_read_as_they_are_at_one_moment(plugin, monkeypatch, change):  # noqa: F811
     """They change right before each of the reads that one answer takes, through the settings file itself."""
