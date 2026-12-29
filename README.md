@@ -64,7 +64,7 @@ Your own edits win. When you rename a chat and take the emoji off or put another
 
 Set `push_pinned_only: true` to get phone notifications from the Hermes Mobile connector only for replies that get a chat pinned, so not for ⚠️, for ⏳ or ⏱️✅ without an answer to you, or in a 🐌 chat. A reply waits up to 30 seconds for its status and is sent when there is none, unless it says itself that it waits. Scheduled jobs, webhooks and system notices still notify.
 
-**Privacy:** most states come from the reply's own markers. Replies without one, and replies that may describe a wait, are sent to [TypeSafe](https://typesafe.ai) after Hermes redacts credentials. With a reply in a chat that waits (⏳ or ⏱️) goes the last message you wrote before it, to find out whether the reply answers it. See the [reference](docs/reference.md#session-status).
+**Privacy:** most states come from the reply's own markers. Replies without one, and replies that may describe a wait, are sent to [TypeSafe](https://typesafe.ai) after Hermes redacts the credentials it recognizes: provider keys, bearer tokens, `NAME=value` secrets, private keys and logins in URLs. It goes by their shape, so a password in a plain sentence (`my password is ...`) is still sent. With a reply in a chat that waits (⏳ or ⏱️) goes the last message you wrote before it, to find out whether the reply answers it. See the [reference](docs/reference.md#session-status).
 
 ## Tests
 
