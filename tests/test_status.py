@@ -3038,6 +3038,21 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
     assert chats.pinned(tip) == theirs
 
 
+def test_a_pass_during_the_import_of_the_gateway_is_skipped_quietly(chats, monkeypatch, caplog):
+    import sys
+    import types
+
+    monkeypatch.setitem(sys.modules, "gateway.run", types.ModuleType("gateway.run"))  # nothing in it is defined yet
+    ticks = iter([False, True])
+    monkeypatch.setattr(chats.worker.stop, "wait", lambda seconds: next(ticks))
+    loop = threading.Thread(target=chats.worker.run)
+    loop.start()
+    loop.join(30)
+    assert not loop.is_alive()
+    assert next(ticks, None) is None  # the pass ran
+    assert [record.getMessage() for record in caplog.records if record.name == chats.worker_module.__name__] == []
+
+
 @pytest.fixture
 def phone(chats, monkeypatch):
     """The connector's module as Hermes loads it, and a send through it as at the end of a turn."""

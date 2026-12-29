@@ -149,8 +149,9 @@ class Worker:
 
     def _served(self) -> Served | None:
         """Set while this process is the gateway that serves the profile."""
-        run = sys.modules.get("gateway.run")
-        runner = run._gateway_runner_ref() if run is not None else None
+        # The worker can start while another thread still imports this module, and the reference is defined late in it.
+        runner_ref = getattr(sys.modules.get("gateway.run"), "_gateway_runner_ref", None)
+        runner = runner_ref() if runner_ref is not None else None
         if runner is None:
             return None
         from gateway.session_authorities import authority_for_home, serving_authorities
