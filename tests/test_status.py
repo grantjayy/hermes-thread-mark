@@ -1462,6 +1462,43 @@ def test_background_wakes_change_nothing_until_they_say_something(chats):
     assert chats.title() == "✋ Contract review"
 
 
+def _joins(chats, earlier=0.0):
+    """The person adds to the running turn: Hermes notes the time and makes no row in the queue."""
+    chats.now += 1
+    chats.sql("INSERT OR REPLACE INTO state_meta (key, value) VALUES ('last-own-message:chat', ?)",
+              str(int((chats.now - earlier) * 1e9)))
+
+
+def _background_turn(chats):
+    chats.turn("started", principal="automation:agent:main:local")
+    chats.sql("UPDATE session_admissions SET started_at = ? WHERE status = 'started'", chats.now)
+
+
+def test_a_message_added_to_a_background_turn_is_being_worked_on(chats):
+    chats.reply("Approved?")
+    assert (chats.title(), chats.pinned()) == ("✋ Contract review", True)
+    _joins(chats)  # before the background result came, so it is about something earlier
+    _background_turn(chats)
+    assert (chats.title(), chats.pinned()) == ("✋ Contract review", True)
+    _joins(chats)
+    assert (chats.title(), chats.pinned()) == ("⏳ Contract review", False)
+    chats.reply("✅ Sent.")
+    chats.turn_ends()
+    assert (chats.title(), chats.pinned()) == ("✅ Contract review", True)
+    _background_turn(chats)
+    assert (chats.title(), chats.pinned()) == ("✅ Contract review", True)
+
+
+def test_a_message_added_to_a_background_turn_ends_the_pin_of_the_answer_before_it(chats):
+    chats.says("Can it do more?", ANSWER)
+    _background_turn(chats)
+    assert (chats.title(), chats.pinned()) == ("⏳ Contract review", True)
+    _joins(chats)
+    assert (chats.title(), chats.pinned()) == ("⏳ Contract review", False)
+    chats.turn_ends()
+    assert (chats.title(), chats.pinned()) == ("⏳ Contract review", False)
+
+
 def test_a_stopped_turn_shows_until_the_next_reply(chats):
     last = chats.reply("✅ Done.")
     chats.turn("terminal", "interrupted", mark=last)

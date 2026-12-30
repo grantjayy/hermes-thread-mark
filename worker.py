@@ -359,6 +359,19 @@ class Worker:
         return False, False
 
     @staticmethod
+    def _joined(db: sqlite3.Connection, owner: str) -> float:
+        """When the person added to the running turn, 0.0 if they did not. Text that goes straight into a turn that a
+        background result started gets no row in the queue; Hermes notes only the time."""
+        own = db.execute("SELECT value FROM state_meta WHERE key = ?", (f"last-own-message:{owner}",)).fetchone()
+        if own is None:  # also a Hermes that notes neither this time nor when a turn started
+            return 0.0
+        at = int(own["value"]) / 1e9
+        return at if db.execute(
+            "SELECT 1 FROM session_admissions turn WHERE target_session_id = ? AND status = 'started'"
+            " AND principal_id LIKE 'automation:%' AND started_at < ? AND NOT EXISTS (SELECT 1 FROM"
+            f" session_admissions WHERE {_THEIRS} AND seq > turn.seq)", (owner, at, owner)).fetchone() else 0.0
+
+    @staticmethod
     def _message_before(db: sqlite3.Connection, lineage: tuple[str, ...], reply: Reply) -> Message | None:
         """The last message that the person typed before *reply*, as the chat shows it. The queue also keeps messages that
         they undid and hidden ones that an app wrote, so a text counts only when its own row is shown: the row has the
@@ -489,6 +502,9 @@ class Worker:
             return  # a newer reply came meanwhile
         waits = root in asked
         working, stopped = self._turn(db, served.store, lineage, reply)
+        joined = self._joined(db, root)
+        if joined:
+            working, stopped = True, False
         judged = verdict(record.marked, record.answers, reply.text if reply else "")
         if reply and judged.status == WAITING and chat.reset_at > reply.at:
             stopped = True  # what the reply waits for reports to the chat that /new opened
@@ -521,7 +537,8 @@ class Worker:
         recent = self.clock() - record.reply_at < OLD_SECONDS or record.pinned and chat.pinned
         waiting = waiting or "⏱" in chat.title
         # An answer to the person keeps its pin whatever the chat does next, until they unpin it or write again.
-        if record.answer_at and (reply is None or reply.at < record.answer_at):  # they undid it
+        # They undid it, or added to the turn that runs since.
+        if record.answer_at and (reply is None or reply.at < record.answer_at or joined > record.answer_at):
             record = self.records.change(root, answer_at=0.0)
         unread = bool(record.answer_at) and not self._wrote_since(db, root, record.answered)
         wants_pin = bool(base) and recent and (status == NEEDS_YOU or status == DONE and not waiting or unread)
