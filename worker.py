@@ -362,12 +362,14 @@ class Worker:
     def _joined(db: sqlite3.Connection, owner: str) -> float:
         """When the person added to the running turn, 0.0 if they did not. Text that goes straight into a turn that a
         background result started gets no row in the queue; Hermes notes only the time."""
-        row = db.execute(
-            "SELECT CAST(own.value AS INTEGER) / 1e9 AS at, turn.started_at FROM session_admissions turn JOIN state_meta own"
-            " ON own.key = 'last-own-message:' || turn.target_session_id WHERE turn.target_session_id = ?"
-            " AND turn.status = 'started' AND turn.principal_id LIKE 'automation:%' AND NOT EXISTS (SELECT 1 FROM"
-            f" session_admissions WHERE {_THEIRS} AND seq > turn.seq)", (owner, owner)).fetchone()
-        return row["at"] if row and row["started_at"] and row["at"] > row["started_at"] else 0.0
+        own = db.execute("SELECT value FROM state_meta WHERE key = ?", (f"last-own-message:{owner}",)).fetchone()
+        if own is None:  # also a Hermes that notes neither this time nor when a turn started
+            return 0.0
+        at = int(own["value"]) / 1e9
+        return at if db.execute(
+            "SELECT 1 FROM session_admissions turn WHERE target_session_id = ? AND status = 'started'"
+            " AND principal_id LIKE 'automation:%' AND started_at < ? AND NOT EXISTS (SELECT 1 FROM"
+            f" session_admissions WHERE {_THEIRS} AND seq > turn.seq)", (owner, at, owner)).fetchone() else 0.0
 
     @staticmethod
     def _message_before(db: sqlite3.Connection, lineage: tuple[str, ...], reply: Reply) -> Message | None:
