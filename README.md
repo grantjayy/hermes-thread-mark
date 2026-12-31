@@ -41,9 +41,10 @@ Use any of these words after `/mark`:
 - `wait`: ⏱️
 - `repeat`: 🔁
 - `computer`: 💻
+- `done`: ✅, only with [session status](#session-status)
 - `clear`: remove all marks, with no emoji of its own
 
-Each mark word adds its emoji if absent and removes it if present. Separate words with spaces or commas. Letter case does not matter. With no words, `/mark` shows the current marks.
+Each mark word adds its emoji if absent and removes it if present. `done` and `clear` do not toggle. Separate words with spaces or commas. Letter case does not matter. With no words, `/mark` shows the current marks.
 
 With `session_status` off, `/mark` changes only the Hermes chat title and never renames another platform's conversation. It writes the title the way `/title` does, so an automatic title never replaces it, and it refuses a title that another chat already holds.
 
@@ -59,6 +60,8 @@ Session status puts one emoji behind your marks, for example `⏱️✋ Contract
 ⏱️ also appears by itself while the chat waits on a person or company outside, or when a finished chat waits for another day. It shows only beside ✅ and leaves when that ends. A ⏱️ you set with `/mark wait` stays until you remove it.
 
 Your own edits win. When you rename a chat and take the emoji off or put another one in its place, the title stays as you left it until the chat has something new: a new reply, a question or new work. `/mark wait` also takes off a ⏱️ that appeared by itself.
+
+`/mark done` shows ✅ in place of the current status, without a rename, and follows the same rule: it stays until the chat has something new. `/mark wait done` turns `⏳ Contract review` into `⏱️✅ Contract review`, and the ⏱️ stays until you remove it. `/mark done` changes nothing in a chat without a title or without session status.
 
 ✋ chats are pinned until they stop needing you, and ✅ chats until you archive or unpin them or the work goes on, but not while they have a ⏱️. A chat with a ⏳ or a ⏱️✅ is pinned only when a reply in it answers what you asked. That pin stays, whatever the chat does next, until you unpin or archive the chat or write in it. Reading a chat changes neither its emoji nor its pin. A 🐌 chat is never pinned. A pin you set, and a chat you unpin, stay as you left them. Archiving a chat unpins it, also when you pinned it yourself, because Hermes keeps a pinned chat in the list. Discord threads get the same name as the chat, except while the agent works on your message, because every rename leaves a line in the thread. A thread that a person named keeps that name, and so do archived threads. A thread is renamed at most twice in ten minutes, which is Discord's limit, so its name can lag behind the chat. Set `session_status_discord: false` to leave Discord names out.
 

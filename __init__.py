@@ -15,24 +15,25 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .records import Record, Records, Written
-from .titles import MARKS, compose_title
+from .titles import DONE, MARKS, compose_title
 from .worker import Worker, conversation
 
 logger = logging.getLogger(__name__)
 
-ARGS_HINT = "top|low|wait|repeat|computer|clear"
-DESCRIPTION = "Toggle chat priority marks: top, low, wait, repeat, computer, clear"
+ARGS_HINT = "top|low|wait|repeat|computer|done|clear"
+DESCRIPTION = "Toggle chat priority marks: top, low, wait, repeat, computer, clear. done shows ✅"
 USAGE = (
     "Usage: /mark top|low|wait|repeat|computer (toggle, several allowed) or /mark clear.\n"
-    "🔺 top · 🐌 low · ⏱️ wait · 🔁 repeat · 💻 computer"
+    "🔺 top · 🐌 low · ⏱️ wait · 🔁 repeat · 💻 computer\n"
+    "/mark done shows ✅ until the chat has something new. It combines with the others: /mark wait done"
 )
 _locks: dict[str, asyncio.Lock] = {}
 
 
 def parse_args(raw: str) -> Optional[list[str]]:
-    """Lower-cased requested keys; ``None`` when any word is not a mark or ``clear``."""
+    """Lower-cased requested keys; ``None`` when any word is not a mark, ``done`` or ``clear``."""
     words = [word for word in (raw or "").replace(",", " ").lower().split() if word]
-    if any(word not in MARKS and word != "clear" for word in words):
+    if any(word not in MARKS and word not in ("done", "clear") for word in words):
         return None
     return words
 
@@ -40,21 +41,22 @@ def parse_args(raw: str) -> Optional[list[str]]:
 def toggle(active: set[str], words: list[str]) -> set[str]:
     current = set(active)
     for word in words:
-        current = set() if word == "clear" else current ^ {word}
+        if word != "done":  # a status, not a mark
+            current = set() if word == "clear" else current ^ {word}
     return current
 
 
-def describe(active: set[str]) -> str:
-    if not active:
-        return "No marks on this chat."
-    return "Marks: " + ", ".join(f"{MARKS[key]} {key}" for key in MARKS if key in active)
+def describe(active: set[str], done: bool = False) -> str:
+    shown = [f"{MARKS[key]} {key}" for key in MARKS if key in active] + [f"{DONE} done"] * done
+    return "Marks: " + ", ".join(shown) if shown else "No marks on this chat."
 
 
 async def mark_session_title(raw_args: str, session_id: str, records: Optional[Records] = None) -> str:
     """Toggle marks on the Hermes title of *session_id*, through the store ``/title`` writes.
 
     With *records* (session status was used here), taking off a ⏱️ that status set counts as an edit of the emoji by
-    hand: it stays off until the chat has something new.
+    hand: it stays off until the chat has something new. ``done`` is such an edit too, so without session status, which
+    takes the ✅ off again, it is refused.
     """
     from gateway.run import _gateway_runner_ref
 
@@ -105,7 +107,12 @@ def _mark(store: Any, session_id: str, words: list[str], records: Optional[Recor
         active = set(marks)
         if not words:
             return describe(active) + "\n" + USAGE
+        if "done" in words and (record is None or record.idle or not base):
+            return f"Could not set {DONE}: this chat has no title yet, or session status does not follow it."
         wanted = toggle(active, words)
+        # Where ✅ already shows there is nothing to choose, and a choice would keep a later automatic ⏱️ away.
+        finish = "done" in words and status != DONE
+        status = DONE if finish else status
         try:
             new_title = sanitize_title(compose_title(wanted, status, base)) or ""
         except ValueError as exc:
@@ -124,11 +131,12 @@ def _mark(store: Any, session_id: str, words: list[str], records: Optional[Recor
             changed: dict = {"manual_wait": "wait" in wanted} if {"wait", "clear"} & set(words) else {}
             if record and not record.idle:
                 changed["written"] = Written(new_title, new_title, status, base)
-                if (record.auto_wait or record.chosen is not None) and "wait" in active - wanted:
-                    changed |= {"auto_wait": False, "chosen": status, "chosen_about": record.about()}
+                if finish or (record.auto_wait or record.chosen is not None) and "wait" in active - wanted:
+                    changed |= {"auto_wait": False, "chosen": (MARKS["wait"] if "wait" in wanted else "") + status,
+                                "chosen_about": record.about()}
             if changed:
                 records.change(root, **changed)
-        return describe(wanted)
+        return describe(wanted, "done" in words)
 
 
 def register(ctx) -> None:
