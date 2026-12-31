@@ -1818,6 +1818,85 @@ def test_mark_and_status_share_a_title(chats, plugin, monkeypatch):  # noqa: F81
     assert chats.title() == "✅ Contract review"
 
 
+@pytest.mark.parametrize("reply, shown", [("⏳ Running.", "⏳"), ("Approved?", "✋"), (None, "⚠️")])
+@pytest.mark.parametrize("words, front, answer", [
+    ("done", "✅", "Marks: ✅ done"), ("wait done", "⏱️✅", "Marks: ⏱️ wait, ✅ done"),
+    ("done, wait", "⏱️✅", "Marks: ⏱️ wait, ✅ done")])
+def test_mark_done_holds_until_something_new_comes(chats, mark, reply, shown, words, front, answer):
+    if reply:
+        chats.reply(reply)
+    else:
+        chats.turn("terminal", "interrupted", mark=10**9)
+    assert chats.title() == f"{shown} Contract review"
+    assert mark(words) == answer
+    assert chats.store.sessions.get_title("chat") == f"{front} Contract review"
+    for _ in range(3):
+        chats.now += 86400
+        assert (chats.title(), chats.pinned()) == (f"{front} Contract review", False)
+    theirs = front.removesuffix("✅")
+    chats.reply("Which one?\n\nApproved?")
+    if not reply:
+        chats.turn("terminal", "completed")
+    assert (chats.title(), chats.pinned()) == (f"{theirs}✋ Contract review", True)
+    chats.off()
+    assert chats.store.sessions.get_title("chat") == f"{theirs} Contract review".strip()
+
+
+def test_mark_done_during_a_turn_gives_way_to_its_reply(chats, mark):
+    chats.turn("started")
+    assert chats.title() == "⏳ Contract review"
+    mark("done")
+    assert chats.title() == "✅ Contract review"
+    chats.reply("Approved?")
+    chats.turn("terminal", "completed")
+    assert chats.title() == "✋ Contract review"
+
+
+def test_mark_done_does_not_hide_an_approval_that_opens_later(chats, mark):
+    chats.reply("⏳ Running.")
+    chats.pass_()
+    mark("done")
+    chats.open = {"chat": ["approval"]}
+    assert (chats.title(), chats.pinned()) == ("✋ Contract review", True)
+
+
+def test_marks_beside_a_chosen_done(chats, mark):
+    chats.reply("⏳ Running.")
+    chats.pass_()
+    mark("wait done")
+    assert mark("wait") == "No marks on this chat."
+    assert chats.title() == "✅ Contract review"
+    assert mark("top wait") == "Marks: 🔺 top, ⏱️ wait"
+    assert chats.title() == "🔺⏱️✅ Contract review"
+    assert mark("clear done") == "Marks: ✅ done"
+    assert chats.title() == "✅ Contract review"
+
+
+def test_mark_done_on_a_finished_chat_leaves_its_waits_automatic(chats, mark):
+    chats.reply("✅ Sent.")
+    assert chats.title() == "✅ Contract review"
+    assert mark("done") == "Marks: ✅ done"
+    assert (chats.title(), chats.pinned()) == ("✅ Contract review", True)
+    _watch(chats, "sms")
+    assert chats.title() == "⏱️✅ Contract review"
+    _watch(chats, "sms", "finished")
+    assert chats.title() == "✅ Contract review"
+
+
+@pytest.mark.parametrize("why", ["off", "untitled", "not looked at yet"])
+def test_mark_done_changes_nothing_where_no_status_shows(chats, mark, why):
+    chats.reply("⏳ Running.")
+    if why == "untitled":
+        chats.store.sessions.set_title("chat", None)
+    if why != "not looked at yet":
+        chats.pass_()
+    if why == "off":
+        chats.off()
+    before = chats.store.sessions.get_title("chat"), chats.records.all()
+    assert mark("wait done").startswith("Could not set ✅")
+    assert (chats.store.sessions.get_title("chat"), chats.records.all()) == before
+
+
 def test_a_rename_keeps_its_words_and_its_provenance(chats):
     from persistence.conversation.sessions import TitleSource
 
@@ -2988,10 +3067,10 @@ def test_any_order_of_events_leaves_the_persons_title_pin_and_marks(chats, plugi
                 chats.store.sessions.set_title(tip, title.removesuffix(words) + f"Edited {count}")
                 words = f"Edited {count}"
         elif event == "mark":
-            mark = pick.choice(["top", "low", "wait", "clear"])
+            mark = pick.choice(["top", "low", "wait", "done", "clear"])
             shown = "⏱" in split_front(tip)
             answer = asyncio.run(plugin.module.mark_session_title(mark, tip, chats.records))
-            if not answer.startswith("Could not"):  # no room for it in the title
+            if not answer.startswith("Could not") and mark != "done":  # no room for it in the title; done is no mark
                 if mark == "wait":  # also takes off one that is not theirs
                     marks = marks - {mark} if shown else marks | {mark}
                 else:

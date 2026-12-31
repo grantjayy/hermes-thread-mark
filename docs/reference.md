@@ -5,6 +5,7 @@
 - Marks appear in this order: 🔺 🐌 ⏱️ 🔁 💻. The marks and the status touch each other. One space separates them from the title, unless the title starts with its own emoji.
 - The parser accepts an existing ⏱ without its emoji presentation suffix. It deduplicates marks and accepts marks with no spaces between them.
 - The plugin applies words left to right. `clear low` removes all active marks, then adds 🐌. Invalid words leave the title unchanged.
+- `done` is a status and not a mark: it is stored like a ✅ the person types into the title, `clear` does not remove it, and where ✅ already shows it changes nothing. A command with `done` is refused whole when session status does not follow the chat.
 - A title longer than the store's limit is refused, with no change. Clearing every mark from a title that held only marks leaves the chat untitled.
 
 ## Gateway integration

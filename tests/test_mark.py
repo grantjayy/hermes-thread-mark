@@ -91,6 +91,9 @@ def test_app_chat_marks_the_hermes_title(plugin, tmp_path, monkeypatch):
     assert mark("wait") == "Marks: 🔺 top"
     assert mark("").startswith("Marks: 🔺 top\nUsage:")
     assert mark("urgent").startswith("Usage:")
+    # Without session status nothing would ever take the ✅ off again.
+    assert mark("low done").startswith("Could not set ✅")
+    assert store.sessions.get_title("app-chat") == "🔺 Fix the build"
     assert mark("clear") == "No marks on this chat."
     assert store.sessions.get_title("app-chat") == "Fix the build"
     # The mark is a user rename: an automatic title never replaces it afterwards.
